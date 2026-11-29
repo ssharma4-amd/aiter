@@ -1324,7 +1324,7 @@ __device__ __forceinline__ int glm53_shared_down_items(const Glm53SharedArgs& sh
     return sh.down!=nullptr ? (sh.tokens+rows-1)/rows*(Shape::Hidden/128) : 0;
 }
 
-template<class Shape,int KT,int MA>
+template<class Shape,int KT,int MA,bool FuseShards=false>
 __device__ void glm53_shared_down_item_ma(const Glm53SharedArgs& sh,__hip_bfloat16* output,int rows,int item)
 {
     constexpr int K=KT*128,ColumnTiles=Shape::Hidden/128;
@@ -1338,6 +1338,11 @@ __device__ void glm53_shared_down_item_ma(const Glm53SharedArgs& sh,__hip_bfloat
 #pragma unroll
     for(int m=0;m<MA;++m) token[m]=min(row_block*16*MA+m*16+lane_row,sh.tokens-1);
     opus::vector_t<float,4> acc[2][MA]={};
+    // FuseShards: the item sums every kernel shard's K range (each shard's
+    // operands at its offsets) before its one store.
+    for(int shard=0;shard<(FuseShards?glm53_shards(sh):1);++shard)
+    {
+    const Glm53SharedArgs ss=FuseShards?glm53_shared_shard<Shape>(sh,shard,K):sh;
 #pragma unroll
     for(int kt=0;kt<KT;++kt)
     {
@@ -1346,19 +1351,20 @@ __device__ void glm53_shared_down_item_ma(const Glm53SharedArgs& sh,__hip_bfloat
         for(int i=0;i<2;++i)
         {
             const int64_t tile=static_cast<int64_t>(column_tile*8+wave*2+i)*KT+kt;
-            *reinterpret_cast<uint4*>(w[i].bytes)=*reinterpret_cast<const uint4*>(sh.down+(tile*64+lane)*32);
-            *reinterpret_cast<uint4*>(w[i].bytes+16)=*reinterpret_cast<const uint4*>(sh.down+(tile*64+lane)*32+16);
-            sw[i]=sh.down_scales[tile*64+lane];
+            *reinterpret_cast<uint4*>(w[i].bytes)=*reinterpret_cast<const uint4*>(ss.down+(tile*64+lane)*32);
+            *reinterpret_cast<uint4*>(w[i].bytes+16)=*reinterpret_cast<const uint4*>(ss.down+(tile*64+lane)*32+16);
+            sw[i]=ss.down_scales[tile*64+lane];
         }
 #pragma unroll
         for(int m=0;m<MA;++m)
         {
             IQ2RActivationFragment a;
-            const uint32_t sa=glm53_shared_fragment(sh.act+static_cast<int64_t>(token[m])*K+kt*128,lane,a);
+            const uint32_t sa=glm53_shared_fragment(ss.act+static_cast<int64_t>(token[m])*K+kt*128,lane,a);
 #pragma unroll
             for(int i=0;i<2;++i)
                 acc[i][m]=mma(w[i].words,a.words,acc[i][m],sw[i],sa,opus::number<0>{},opus::number<0>{});
         }
+    }
     }
 #pragma unroll
     for(int i=0;i<2;++i)
@@ -1375,16 +1381,21 @@ __device__ void glm53_shared_down_item_ma(const Glm53SharedArgs& sh,__hip_bfloat
         }
 }
 
-template<class Shape,int KT>
+template<class Shape,int KT,bool FuseShards=false>
 __device__ __forceinline__ void glm53_shared_down_item(const Glm53SharedArgs& sh,__hip_bfloat16* output,int rows,int item)
 {
     const int ma=glm53_shared_ma(sh.tokens);
-    if(ma==1) glm53_shared_down_item_ma<Shape,KT,1>(sh,output,rows,item);
-    else if(ma==2) glm53_shared_down_item_ma<Shape,KT,2>(sh,output,rows,item);
-    else glm53_shared_down_item_ma<Shape,KT,4>(sh,output,rows,item);
+    if(ma==1) glm53_shared_down_item_ma<Shape,KT,1,FuseShards>(sh,output,rows,item);
+    else if(ma==2) glm53_shared_down_item_ma<Shape,KT,2,FuseShards>(sh,output,rows,item);
+    else glm53_shared_down_item_ma<Shape,KT,4,FuseShards>(sh,output,rows,item);
 }
 
-template<class Shape,int Waves,int MAtoms,int Groups,int XCD,int TaskGroup,int KT,int Occupancy,int Classes,int Entries>
+// FuseShards (several kernel shards, i.e. TP1/TP2 ranks): an item runs every
+// shard of its task's K in turn, summing them in FP32 before one BF16 store,
+// so ``output`` is one [M, DownRows] and the expert's book in LDS serves the
+// whole item. Otherwise an item is one shard's task (shard s's task t is
+// virtual task s * tasks + t) and ``output`` is [shards][M][DownRows].
+template<class Shape,int Waves,int MAtoms,int Groups,int XCD,int TaskGroup,int KT,int Occupancy,int Classes,int Entries,bool FuseShards=false>
 __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
     const opus::fp8_t* __restrict__ activations,
     const uint8_t* __restrict__ activation_scales,
@@ -1407,17 +1418,22 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
     // (three workgroups per CU) without spilling.
     const int lane=threadIdx.x,wave=__builtin_amdgcn_readfirstlane(threadIdx.y),linear=wave*64+lane;
     const int lane_row=lane%16,lane_group=lane/16;
-    // Tasks of every shard: shard s's task t is virtual task s * tasks + t.
-    const int shards=glm53_shards(sh),tasks_per_shard=task_count[0],nt=tasks_per_shard*shards;
+    const int shards=glm53_shards(sh),tasks_per_shard=task_count[0];
+    const int nt=FuseShards?tasks_per_shard:tasks_per_shard*shards;
+    const int out_shards=FuseShards?1:shards;
     opus::gmem<uint8_t> a_buffer(activations,static_cast<unsigned int>(shards*M*K));
-    opus::gmem<opus::bf16_t> out_buffer(output,static_cast<unsigned int>(shards*M*Shape::DownRows*sizeof(__hip_bfloat16)));
+    opus::gmem<opus::bf16_t> out_buffer(output,static_cast<unsigned int>(out_shards*M*Shape::DownRows*sizeof(__hip_bfloat16)));
     opus::gmem<uint8_t> scale_buffer(activation_scales,static_cast<unsigned int>(shards*M*(K/32)));
     {
         const int2 span=glm53_shared_span(sh);
         const int shard_items=glm53_shared_down_items<Shape>(sh);
-        for(int item=span.x;item>=0 && item<shard_items*shards;item+=span.y)
-            glm53_shared_down_item<Shape,KT>(glm53_shared_shard<Shape>(sh,item/shard_items,K),
-                                             output+static_cast<int64_t>(item/shard_items)*M*Shape::DownRows,M,item%shard_items);
+        if constexpr(FuseShards)
+            for(int item=span.x;item>=0 && item<shard_items;item+=span.y)
+                glm53_shared_down_item<Shape,KT,true>(sh,output,M,item);
+        else
+            for(int item=span.x;item>=0 && item<shard_items*shards;item+=span.y)
+                glm53_shared_down_item<Shape,KT>(glm53_shared_shard<Shape>(sh,item/shard_items,K),
+                                                 output+static_cast<int64_t>(item/shard_items)*M*Shape::DownRows,M,item%shard_items);
         if(static_cast<int>(blockIdx.x)>=glm53_routed_grid(sh))return;
     }
     int previous_expert=-1;
@@ -1439,15 +1455,13 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
             task=first+local%valid;output_tile=local/valid;
         }
         const int n_tile=output_tile;
-        const int shard=task/tasks_per_shard;
+        const int first_shard=FuseShards?0:task/tasks_per_shard;
         task%=tasks_per_shard;
         const int begin=tasks[task*3],count=tasks[task*3+1],expert=tasks[task*3+2];
         if(begin<0 || count<=0 || begin+count>M || expert<0 || expert>=expert_count)continue;
-        const int64_t stacked=static_cast<int64_t>(shard)*expert_count+expert;
-        const uint8_t* data=all_data+stacked*data_bytes;
-        const uint8_t* aux=all_auxiliary+stacked*auxiliary_bytes;
-        // Rows of this shard's input, scales and route output.
-        const int shard_row=shard*M;
+        // Every shard of an expert holds the same book, so the first shard's
+        // aux stages it for all of them.
+        const uint8_t* aux=all_auxiliary+(static_cast<int64_t>(first_shard)*expert_count+expert)*auxiliary_bytes;
         // 1,024 entries stage only copy 0 (8 KB rather than 32 KB of stored
         // copies) and form copies 1-3 before the barrier.
         bool form_book=false;
@@ -1466,6 +1480,17 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
         {
             const int row_count=min(Rows,begin+count-row_base);
             const int active_m=(row_count+15)/16;
+            // FuseShards: the sums of the shards done so far (per group).
+            [[maybe_unused]] opus::vector_t<float,4> fused[FuseShards?Groups:1][3][MAtoms]={};
+            for(int shard=first_shard;shard<(FuseShards?shards:first_shard+1);++shard)
+            {
+            const int64_t stacked=static_cast<int64_t>(shard)*expert_count+expert;
+            const uint8_t* data=all_data+stacked*data_bytes;
+            const uint8_t* shard_aux=all_auxiliary+stacked*auxiliary_bytes;
+            // Rows of this shard's input and scales (and, unfused, route output).
+            const int shard_row=shard*M;
+            const int out_row=FuseShards?0:shard_row;
+            if(FuseShards && shard>first_shard)__syncthreads();  // the previous shard's LDS reads are done
 #pragma unroll
             for(int copy=0;copy<(Rows*K+Threads*16-1)/(Threads*16);++copy)
             {
@@ -1484,7 +1509,7 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
             uint64_t pending_bases=0;
             {
                 const int nb=n_tile*(Columns/16)+wave*3;
-                pending_bases=iq2r_triplet_bases<Classes,KT,Entries>(aux,nb,lane_row);
+                pending_bases=iq2r_triplet_bases<Classes,KT,Entries>(shard_aux,nb,lane_row);
 #pragma unroll
                 for(int kt=0;kt<KT;++kt)pending[kt]=iq2r_load_compact_triplet(data,glm53_ws_source_base<KT,Entries>(nb,kt),lane);
                 if constexpr(Entries==1024)
@@ -1511,7 +1536,7 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
                 if(group+1<Groups)
                 {
                     const int nb=n_block+Waves*3;
-                    pending_bases=iq2r_triplet_bases<Classes,KT,Entries>(aux,nb,lane_row);
+                    pending_bases=iq2r_triplet_bases<Classes,KT,Entries>(shard_aux,nb,lane_row);
 #pragma unroll
                     for(int kt=0;kt<KT;++kt)pending[kt]=iq2r_load_compact_triplet(data,glm53_ws_source_base<KT,Entries>(nb,kt),lane);
                     if constexpr(Entries==1024)
@@ -1526,6 +1551,29 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
                     for(int kt=1;kt<KT;kt+=2)compressed[kt].third.w>>=4;
                 opus::vector_t<float,4> sums[3][MAtoms];
                 glm53_down_tp4_triplet<KT,MAtoms,Classes,Entries>(compressed,shared.codebook,bases,shared.input,shared.scales,active_m,lane_row,lane_group,sums);
+                const float gain=iq2r_gain<Classes>(shard_aux,auxiliary_bytes,0);
+                if constexpr(FuseShards)
+                {
+                    // The group loop is not unrolled: pick the group's sums with
+                    // a compile-time index (a uniform branch), not a register
+                    // array indexed at run time.
+#pragma unroll
+                    for(int g=0;g<Groups;++g)
+                    {
+                        if(g!=group)continue;
+#pragma unroll
+                        for(int atom=0;atom<3;++atom)
+#pragma unroll
+                        for(int m=0;m<MAtoms;++m)
+#pragma unroll
+                            for(int c=0;c<4;++c)
+                            {
+                                fused[g][atom][m][c]+=sums[atom][m][c]*gain;
+                                sums[atom][m][c]=fused[g][atom][m][c];
+                            }
+                    }
+                    if(shard<shards-1)continue;
+                }
 #pragma unroll
                 for(int atom=0;atom<3;++atom)
 #pragma unroll
@@ -1536,9 +1584,11 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
                     const int out_col=n_block*16+atom*16+lane_group*4;
                     opus::vector_t<opus::bf16_t,4> packed;
 #pragma unroll
-                    for(int c=0;c<4;++c)packed[c]=__builtin_bit_cast(opus::bf16_t,__float2bfloat16(sums[atom][m][c]*iq2r_gain<Classes>(aux,auxiliary_bytes,0)));
-                    out_buffer.template store<4>(packed,glm53_row_offset(out_r<row_count,(shard_row+row_base+out_r)*Shape::DownRows+out_col));
+                    for(int c=0;c<4;++c)
+                        packed[c]=__builtin_bit_cast(opus::bf16_t,__float2bfloat16(FuseShards?sums[atom][m][c]:sums[atom][m][c]*gain));
+                    out_buffer.template store<4>(packed,glm53_row_offset(out_r<row_count,(out_row+row_base+out_r)*Shape::DownRows+out_col));
                 }
+            }
             }
             __syncthreads();
         }
@@ -3548,8 +3598,8 @@ void iq2r_glm53_gate_out(const aiter_tensor_t& activations,
     const bool prefill = kernel == kGlm53GatePrefill;
     AITER_CHECK(prefill || kernel == kGlm53GateDecodeNoBarrier, "GLM-5.3 IQ2R gate kernel id");
     AITER_CHECK(!prefill || shards == 1, "GLM-5.3 IQ2R prefill gate runs one kernel shard per launch");
-    AITER_CHECK(tokens >= 2 && tokens <= (prefill ? 4096 : 1024),
-                "GLM-5.3 IQ2R gate token range: decode 2..1024, prefill 2..4096");
+    AITER_CHECK(tokens >= (prefill ? 2 : 1) && tokens <= (prefill ? 4096 : 1024),
+                "GLM-5.3 IQ2R gate token range: decode 1..1024, prefill 2..4096");
     const int rows = prefill ? 64 : 16;
     glm53_check_tasks(tasks, task_count, (routes + rows - 1) / rows + std::min(routes, Shape::Experts));
     const aiter_tensor_t none{};
@@ -3625,13 +3675,17 @@ void iq2r_glm53_down_out(const aiter_tensor_t& activations,
     const int shards = glm53_stack_shards(data);
     glm53_check_device({&activations, &scales, &auxiliary, &tasks, &task_count, &output}, data);
     const int routes = static_cast<int>(activations.size(activations.dim() - 2));
-    AITER_CHECK(routes >= 2 * kGlm53RouteSlots && routes <= 1024 * kGlm53RouteSlots,
-                "GLM-5.3 IQ2R decode down covers M2..1024");
+    AITER_CHECK(routes >= kGlm53RouteSlots && routes <= 1024 * kGlm53RouteSlots,
+                "GLM-5.3 IQ2R decode down covers M1..1024");
     glm53_check_tasks(tasks, task_count, (routes + 31) / 32 + std::min(routes, Shape::Experts));
-    AITER_CHECK(output.dtype() == AITER_DTYPE_bf16 && glm53_shard_matrix(output, shards, routes, Shape::DownRows),
-                "GLM-5 IQ2R down output must be BF16 [shards, routes, down rows] ([routes, down rows] for one shard)");
-    AITER_CHECK(kernel == kGlm53DownSingle || (kernel == kGlm53DownOrdered && !tp4) || (kernel == kGlm53DownSingle2 && tp4),
-                "GLM-5.3 IQ2R down kernel id");
+    const bool fused = kernel == kGlm53DownSingleFused || kernel == kGlm53DownSingle2Fused;
+    // The fused kernels sum the shards inside the launch: one output.
+    AITER_CHECK(output.dtype() == AITER_DTYPE_bf16 &&
+                    glm53_shard_matrix(output, fused ? 1 : shards, routes, Shape::DownRows),
+                "GLM-5 IQ2R down output must be BF16 [routes, down rows] (fused) or [shards, routes, down rows]");
+    AITER_CHECK(kernel == kGlm53DownSingle || (kernel == kGlm53DownOrdered && !tp4) ||
+                    (kernel == kGlm53DownSingle2 && tp4) || (fused && shards > 1),
+                "GLM-5.3 IQ2R down kernel id (the fused ids need several kernel shards)");
     AITER_CHECK(shards == 1 || tp4, "GLM-5.3 IQ2R kernel shards are 512 wide (the TP4 down kernels)");
     AITER_CHECK(grid_multiplier >= 1 && grid_multiplier <= 16, "GLM-5.3 IQ2R down grid multiplier");
     const aiter_tensor_t none{};
@@ -3644,7 +3698,7 @@ void iq2r_glm53_down_out(const aiter_tensor_t& activations,
     if(sh.down != nullptr)
     {
         const int tokens = routes / kGlm53RouteSlots, rows = glm53_host_shared_rows(tokens);
-        const int items  = (tokens + rows - 1) / rows * (Shape::Hidden / 128) * shards;
+        const int items  = (tokens + rows - 1) / rows * (Shape::Hidden / 128) * (fused ? 1 : shards);
         if(routed_blocks + items <= 2 * static_cast<int>(get_num_cu_func()))
         {
             shared_blocks           = items;
@@ -3663,7 +3717,13 @@ void iq2r_glm53_down_out(const aiter_tensor_t& activations,
         static_cast<int>(glm53_stack_bytes(data)), static_cast<int>(glm53_stack_bytes(auxiliary)), launch_sh
     // Single: one 16-row atom per pass for decode-sized tasks, three workgroups per CU.
 #define GLM53_DOWN_LAUNCH(E)                                                                            \
-    if(tp4 && kernel == kGlm53DownSingle2)                                                              \
+    if(kernel == kGlm53DownSingle2Fused)                                                                \
+        hipLaunchKernelGGL((glm53_down_tp4_kernel<Shape, 4, 1, 2, 8, 4, 4, 2, C, E, true>),                    \
+                           grid, dim3(64, 4), 0, getCurrentHIPStream(), GLM53_DOWN_ARGS);               \
+    else if(kernel == kGlm53DownSingleFused)                                                            \
+        hipLaunchKernelGGL((glm53_down_tp4_kernel<Shape, 4, 1, 2, 8, 4, 4, 3, C, E, true>),                    \
+                           grid, dim3(64, 4), 0, getCurrentHIPStream(), GLM53_DOWN_ARGS);               \
+    else if(tp4 && kernel == kGlm53DownSingle2)                                                         \
         hipLaunchKernelGGL((glm53_down_tp4_kernel<Shape, 4, 1, 2, 8, 4, 4, 2, C, E>),                          \
                            grid, dim3(64, 4), 0, getCurrentHIPStream(), GLM53_DOWN_ARGS);               \
     else if(tp4)                                                                                        \

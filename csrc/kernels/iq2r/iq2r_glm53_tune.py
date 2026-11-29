@@ -224,12 +224,19 @@ def poison(output, workspace) -> None:
 
 def candidates(tokens: int, intermediate_size: int, shared: bool = False):
     tp8 = intermediate_size == 256
+    down_kernels = ("ordered", "single") if tp8 else ("single", "single2")
+    if intermediate_size > glm53.SHARD_INTERMEDIATE:
+        # Several kernel shards: the fused downs too.
+        down_kernels += ("single_fused", "single2_fused")
     if tokens == 1:
+        # The M1 kernels, or M1 through the decode path (gate "decode_m1").
         yield IQ2RGlm53Config("nobarrier", 2, "route9", 4, 1)
+        downs = [("route9", 4)] + list(itertools.product(down_kernels, (2, 4, 8)))
+        for grid, (down, down_grid) in itertools.product((1, 2, 4), downs):
+            yield IQ2RGlm53Config("decode_m1", grid, down, down_grid, 1)
         return
     if tokens <= MAX_DECODE_TOKENS:
         downs = [("route9", 4)] if tokens in (2, 4) else []
-        down_kernels = ("ordered", "single") if tp8 else ("single", "single2")
         downs += list(itertools.product(down_kernels, (2, 4, 8)))
         for gate, grid in itertools.product(("nobarrier",), (1, 2, 4)):
             for down, down_grid in downs:

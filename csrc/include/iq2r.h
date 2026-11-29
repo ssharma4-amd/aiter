@@ -26,6 +26,11 @@ enum Glm53DownKernel : int64_t
     kGlm53DownSingle  = 2,
     // TP4 single built for two workgroups per CU (more VGPRs per wave)
     kGlm53DownSingle2 = 3,
+    // Several kernel shards (TP1/TP2): single / single2 summing every shard
+    // of an item in FP32 before one store; the plain ids keep one item per
+    // shard (more items, a per-shard output summed by the reduce).
+    kGlm53DownSingleFused  = 4,
+    kGlm53DownSingle2Fused = 5,
 };
 
 void iq2r_glm53_m1_route_quant_out(const aiter_tensor_t& input,

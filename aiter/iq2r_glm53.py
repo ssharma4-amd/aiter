@@ -144,9 +144,20 @@ def iq2r_glm53_shards(intermediate_size: int) -> int:
 _SLABS = {512: (1, 3584), 1024: (2, 7296)}
 _QUAD_TILE_BYTES = {512: 2304, 1024: 2432}
 
-GATE_KERNELS = {"nobarrier": 1, "prefill": 2}
-# "single2": the TP4 single down built for two workgroups per CU.
-DOWN_KERNELS = {"ordered": 1, "single": 2, "single2": 3}
+# "decode_m1": M1 through the decode path (route sort + the nobarrier decode gate)
+# rather than the M1 kernels; the decode gate keeps an expert's items together
+# (one book per expert), which wins for wide ranks.
+GATE_KERNELS = {"nobarrier": 1, "prefill": 2, "decode_m1": 1}
+# "single2": the TP4 single down built for two workgroups per CU. "_fused":
+# with several kernel shards (TP1/TP2), an item sums every shard in FP32
+# before one store (fewer, longer items; no per-shard output to reduce).
+DOWN_KERNELS = {
+    "ordered": 1,
+    "single": 2,
+    "single2": 3,
+    "single_fused": 4,
+    "single2_fused": 5,
+}
 
 
 # --------------------------------------------------------------------------
@@ -942,13 +953,16 @@ def _config_problem(
 ) -> str | None:
     """Why ``config`` cannot run ``tokens`` tokens as written, or None.
 
-    The fields each path reads: M1 only the down kernel (route9); decode
-    (gate ``nobarrier``, M2..1024) all but ``down_chunks``, and ``down_grid``
-    only for a non-route9 down; prefill (gate and down ``prefill``) the gate
-    grid and ``down_chunks``.
+    The fields each path reads: M1 only the down kernel (route9), unless the
+    gate is ``decode_m1``, which runs M1 through the decode path; decode (gate
+    ``nobarrier``, M2..1024) all but ``down_chunks``, and ``down_grid`` only
+    for a non-route9 down; prefill (gate and down ``prefill``) the gate grid
+    and ``down_chunks``.
     """
-    if tokens == 1:
+    if tokens == 1 and config.gate_kernel != "decode_m1":
         return None if config.down_kernel == "route9" else "M1 needs down route9"
+    if config.gate_kernel == "decode_m1" and tokens != 1:
+        return "the decode gate choice runs M1 through the decode path (M1 only)"
     if config.gate_kernel not in GATE_KERNELS:
         return f"unknown gate kernel {config.gate_kernel!r}"
     if not 1 <= config.gate_grid <= 8:
@@ -960,15 +974,20 @@ def _config_problem(
     if tokens > MAX_DECODE_TOKENS:
         return f"decode kernels cover M2..{MAX_DECODE_TOKENS}"
     if config.down_kernel == "route9":
-        return None if tokens in (2, 4) else "route9 covers M1, M2 and M4"
+        return None if tokens in (1, 2, 4) else "route9 covers M1, M2 and M4"
     if config.down_kernel not in DOWN_KERNELS:
         return f"unknown decode down kernel {config.down_kernel!r}"
     # A rank wider than a shard runs SHARD_INTERMEDIATE-wide kernels.
     width = min(intermediate_size, SHARD_INTERMEDIATE)
     if config.down_kernel == "ordered" and width != 256:
         return "the ordered down kernel is TP8 (intermediate 256) only"
-    if config.down_kernel == "single2" and width != 512:
+    if config.down_kernel in ("single2", "single2_fused") and width != 512:
         return "the single2 down kernel runs 512-wide (TP4) shards only"
+    if (
+        config.down_kernel.endswith("_fused")
+        and intermediate_size <= SHARD_INTERMEDIATE
+    ):
+        return "the fused down kernels sum several kernel shards (TP1/TP2 ranks)"
     return None if 1 <= config.down_grid <= 16 else "down_grid must be 1..16"
 
 
@@ -1291,7 +1310,9 @@ def iq2r_glm53_moe_out(
     scatter = workspace.scatter_indices[:routes]
     tasks = workspace.tasks
     count = workspace.task_count
-    quant_rows = ROUTE_SLOTS if tokens == 1 else tokens
+    # M1 runs the M1 kernels unless its config takes the decode path.
+    m1 = tokens == 1 and config.gate_kernel != "decode_m1"
+    quant_rows = ROUTE_SLOTS if m1 else tokens
     quant = workspace.route_input_fp8[:quant_rows]
     quant_scales = workspace.route_input_scales[:quant_rows]
     empty = workspace.empty
@@ -1299,7 +1320,7 @@ def iq2r_glm53_moe_out(
     prefill = tokens > 1 and config.gate_kernel == "prefill"
 
     # Route sort and activation quantization, once for every shard.
-    if tokens == 1:
+    if m1:
         # One-row tasks; each route gets its own copy of the quantized row.
         tasks = tasks[:routes]
         iq2r_glm53_m1_route_quant_out(
@@ -1360,7 +1381,7 @@ def iq2r_glm53_moe_out(
         if shared is None
         else (shared.down, shared.down_scales, act)
     )
-    if tokens == 1:
+    if m1:
         iq2r_glm53_gate_m1_out(
             quant, quant_scales, gate_up_data, gate_up_auxiliary, tasks, count,
             intermediate, intermediate_scales, *shared_gate_args,
@@ -1383,13 +1404,17 @@ def iq2r_glm53_moe_out(
         if shards > 1:
             iq2r_glm53_shard_sum_out(out, output)
         return
-    route_output = workspace.stacked(workspace.route_output, routes)
+    # The fused down kernels sum the shards (FP32, one store per route); the
+    # others write each shard's output for the reduce to sum.
+    if config.down_kernel.endswith("_fused"):
+        route_output = workspace.route_output[:routes]
+    else:
+        route_output = workspace.stacked(workspace.route_output, routes)
     iq2r_glm53_down_out(
         intermediate, intermediate_scales, down_data, down_auxiliary, tasks, count,
         route_output, DOWN_KERNELS[config.down_kernel], config.down_grid, scatter,
         *shared_down_args,
     )  # fmt: skip
-    # The reduce also sums the shards.
     iq2r_glm53_route_reduce_out(route_output, topk_weights, scatter, output)
 
 

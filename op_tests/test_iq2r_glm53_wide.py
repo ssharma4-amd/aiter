@@ -13,7 +13,9 @@ import torch
 
 from aiter.iq2r_glm53 import (
     GLM5_NEXT,
+    IQ2RGlm53Config,
     IQ2RGlm53Workspace,
+    iq2r_glm53_config,
     iq2r_glm53_moe_out,
     iq2r_glm53_shards,
     iq2r_glm53_slice_layer,
@@ -24,6 +26,7 @@ from test_iq2r_glm53 import (
     _has_gfx950,
     _reference_moe,
     _reference_shared,
+    _relative_metrics,
     _routing,
     _shared_expert,
 )
@@ -95,8 +98,10 @@ def test_wide_moe_matches_reference(flash_layer, tp, tokens):
 
 @pytest.mark.parametrize("tokens", [1, 4, 16, 256, 1024])
 def test_tp1_equals_tp4_ranks(flash_layer, tokens):
-    """A TP1 rank is its four TP4 shards: the same kernels on the same slices,
-    summed in FP32 like four TP4 ranks' outputs."""
+    """A TP1 rank is its four TP4 shards on the same slices: each shard's
+    output rounds to BF16 and the shards sum in FP32, as four TP4 ranks'
+    outputs sum (bit-identical), except with a fused down, which sums the
+    shards in FP32 before its one BF16 store (equal to rounding)."""
     hidden, topk_weights, topk_ids = _routing(tokens, 0x5A40 + tokens, GLM5_NEXT)
     workspace = IQ2RGlm53Workspace.allocate(
         tokens, _FULL, device="cuda", shape=GLM5_NEXT
@@ -106,7 +111,12 @@ def test_tp1_equals_tp4_ranks(flash_layer, tokens):
         hidden, *_rank(1, 0), topk_weights, topk_ids, tp1, workspace
     )  # fmt: skip
     tp4 = _run(4, hidden, topk_weights, topk_ids).to(torch.bfloat16)
-    assert torch.equal(tp1, tp4)
+    config = iq2r_glm53_config(tokens, _FULL, _ENTRIES, False, GLM5_NEXT)
+    if not config.down_kernel.endswith("_fused"):
+        assert torch.equal(tp1, tp4)
+    else:
+        rmse, cosine = _relative_metrics(tp1, tp4)
+        assert rmse < 1e-2 and cosine > 0.99995, (rmse, cosine)
 
 
 @pytest.mark.parametrize("tp", [1, 2])
@@ -148,3 +158,96 @@ def test_wide_rejects_unstacked_weights(flash_layer):
             hidden, *(t[0] for t in _rank(1, 0)), topk_weights, topk_ids,
             torch.empty_like(hidden), workspace,
         )  # fmt: skip
+
+
+@pytest.mark.parametrize("down", ["single_fused", "single2_fused"])
+@pytest.mark.parametrize("tokens", [2, 3, 16, 64, 256, 1024])
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_tp1_fused_down(flash_layer, down, tokens, with_shared):
+    """The fused downs (every shard of an item summed before one store), with
+    and without the shared expert, vs the dense reference and vs the per-shard
+    down."""
+    shared, exact = _shared_expert(_FULL, GLM5_NEXT.name)
+    part = shared if with_shared else None
+    hidden, topk_weights, topk_ids = _routing(tokens, 0x5B00 + tokens, GLM5_NEXT)
+    expected = _reference_moe(flash_layer, hidden, topk_weights, topk_ids).float()
+    if with_shared:
+        expected += _reference_shared(exact, hidden, GLM5_NEXT.swiglu_limit).float()
+    workspace = IQ2RGlm53Workspace.allocate(
+        tokens, _FULL, device="cuda", shape=GLM5_NEXT
+    )
+    outputs = {}
+    for kernel in (down, down.removesuffix("_fused")):
+        out = torch.empty_like(hidden)
+        config = IQ2RGlm53Config("nobarrier", 2, kernel, 4, 1)
+        iq2r_glm53_moe_out(
+            hidden, *_rank(1, 0), topk_weights, topk_ids, out, workspace,
+            config, shared=part,
+        )  # fmt: skip
+        outputs[kernel] = out
+    _check_moe(outputs[down], expected.to(torch.bfloat16))
+    rmse, cosine = _relative_metrics(
+        outputs[down], outputs[down.removesuffix("_fused")]
+    )
+    assert rmse < 1e-2 and cosine > 0.99995, (rmse, cosine)
+
+
+def test_fused_down_needs_shards():
+    from aiter.iq2r_glm53 import _config_problem
+
+    config = IQ2RGlm53Config("nobarrier", 2, "single_fused", 4, 1)
+    assert _config_problem(config, 16, 2048) is None
+    assert "several kernel shards" in _config_problem(config, 16, 512)
+
+
+@pytest.mark.parametrize("tp", [1, 4])
+@pytest.mark.parametrize("down", ["route9", "single", "single_fused"])
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_m1_decode_path(flash_layer, tp, down, with_shared):
+    """M1 through the decode path (gate "decode_m1": route sort + decode gate)
+    matches the dense reference and the M1 kernels."""
+    if down == "single_fused" and tp != 1:
+        pytest.skip("the fused downs need several kernel shards")
+    width = _FULL // tp
+    shared, exact = _shared_expert(_FULL, GLM5_NEXT.name)
+    part = None
+    if with_shared:
+        part = shared if tp == 1 else _pack_rank_shared(exact, 0, width)
+    hidden, topk_weights, topk_ids = _routing(1, 0x5C01, GLM5_NEXT)
+    workspace = IQ2RGlm53Workspace.allocate(1, width, device="cuda", shape=GLM5_NEXT)
+    outputs = []
+    for config in (
+        IQ2RGlm53Config("decode_m1", 2, down, 4, 1),
+        IQ2RGlm53Config("nobarrier", 2, "route9", 4, 1),
+    ):
+        out = torch.empty_like(hidden)
+        iq2r_glm53_moe_out(
+            hidden, *_rank(tp, 0), topk_weights, topk_ids, out, workspace, config,
+            shared=part,
+        )  # fmt: skip
+        outputs.append(out)
+    rmse, cosine = _relative_metrics(outputs[0], outputs[1])
+    assert rmse < 1e-2 and cosine > 0.99995, (rmse, cosine)
+    if tp == 1:
+        expected = _reference_moe(flash_layer, hidden, topk_weights, topk_ids).float()
+        if with_shared:
+            expected += _reference_shared(exact, hidden, GLM5_NEXT.swiglu_limit).float()
+        _check_moe(outputs[0], expected.to(torch.bfloat16))
+
+
+def test_decode_gate_choice_is_m1_only():
+    from aiter.iq2r_glm53 import _config_problem
+
+    assert (
+        _config_problem(IQ2RGlm53Config("decode_m1", 2, "single", 4, 1), 1, 512) is None
+    )
+    assert (
+        _config_problem(IQ2RGlm53Config("decode_m1", 2, "route9", 4, 1), 1, 2048)
+        is None
+    )
+    assert "M1 only" in _config_problem(
+        IQ2RGlm53Config("decode_m1", 2, "single", 4, 1), 2, 2048
+    )
+    assert "M1 needs down route9" in _config_problem(
+        IQ2RGlm53Config("nobarrier", 2, "single", 4, 1), 1, 2048
+    )

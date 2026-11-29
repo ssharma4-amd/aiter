@@ -595,7 +595,7 @@ void iq2r_glm53_sort_quant_out(const aiter_tensor_t& input,
 {
     iq2r_check_gfx950();
     const int device = input.device_id;
-    glm53_check_input(input, 2, 1024);
+    glm53_check_input(input, 1, 1024);  // M1 too: the decode path's M1 choice
     const int tokens     = static_cast<int>(input.size(0));
     const int64_t routes = static_cast<int64_t>(tokens) * kGlm53RouteSlots;
     glm53_check_routes({&topk_ids}, device, static_cast<int64_t>(tokens) * kGlm53TopK);
