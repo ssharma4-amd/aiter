@@ -1960,3 +1960,15 @@ M,N,K,bias,dtype,outdtype,scaleAB,bpreshuffle
 32,154880,4096,False,torch.bfloat16,torch.bfloat16,False,False
 48,154880,4096,False,torch.bfloat16,torch.bfloat16,False,False
 64,154880,4096,False,torch.bfloat16,torch.bfloat16,False,False
+1,24896,4096,False,torch.bfloat16,torch.bfloat16,False,False
+2,24896,4096,False,torch.bfloat16,torch.bfloat16,False,False
+3,24896,4096,False,torch.bfloat16,torch.bfloat16,False,False
+4,24896,4096,False,torch.bfloat16,torch.bfloat16,False,False
+5,24896,4096,False,torch.bfloat16,torch.bfloat16,False,False
+6,24896,4096,False,torch.bfloat16,torch.bfloat16,False,False
+7,24896,4096,False,torch.bfloat16,torch.bfloat16,False,False
+8,24896,4096,False,torch.bfloat16,torch.bfloat16,False,False
+16,24896,4096,False,torch.bfloat16,torch.bfloat16,False,False
+32,24896,4096,False,torch.bfloat16,torch.bfloat16,False,False
+48,24896,4096,False,torch.bfloat16,torch.bfloat16,False,False
+64,24896,4096,False,torch.bfloat16,torch.bfloat16,False,False
