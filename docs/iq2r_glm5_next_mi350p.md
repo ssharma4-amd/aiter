@@ -17,10 +17,16 @@ kernel shards:
   route9 run every shard in one launch (`Glm53SharedArgs::shards`: the shard is part of the work-item
   index and only moves base pointers; route9 shards on grid z); the reduce (or
   `iq2r_glm53_shard_sum_out` after route9) sums the shards, each rounded to BF16, in FP32 in shard order;
-* prefill runs one shard per launch.
+* prefill runs one shard per launch;
+* two launch choices exist only for wide ranks: the fused decode downs (`single_fused`,
+  `single2_fused`), where an item sums every shard in FP32 before one store (the expert's book staged once
+  per item, no per-shard route output to reduce), and the M1 gate choice `decode_m1`, which runs M1
+  through the decode path (route sort + decode gate) instead of the M1 kernels. The M1 gate is
+  VGPR-bound to one workgroup per CU (147 VGPRs) and stages a book per item; the decode gate keeps an
+  expert's items together. The tuner picks them per M.
 
-A TP1 rank's output is bit-identical to four TP4 ranks' outputs summed in FP32, and a one-shard rank
-(TP4/TP8) computes exactly as before. `IQ2RGlm53Workspace.allocate(tokens, 2048, ...)` sizes the
+A TP1 rank's output is bit-identical to four TP4 ranks' outputs summed in FP32 unless a fused down runs
+(then it is equal to rounding), and a one-shard rank (TP4/TP8) computes exactly as before. `IQ2RGlm53Workspace.allocate(tokens, 2048, ...)` sizes the
 stacked buffers; `iq2r_glm53_pack_shared` stacks the shared expert's shards. ATOM loads TP1/TP2 ranks
 the same way (`Iq2rMoEMethod`).
 
@@ -45,17 +51,17 @@ One GLM-5.3-Flash MoE layer at TP1, synthetic weights, routed experts only, CUDA
 experts read from HBM (us). IQ2R v3 with the tuned rows; MXFP4 with aiter's default kernels (there are no
 128-CU MXFP4 rows for these shapes).
 
-| M | IQ2R v3 | MXFP4 A4W4 | MXFP4 A8W4 |
-|---|---|---|---|
-| 1 | 55.8 | 55.6 | 55.7 |
-| 2 | 74.5 | 88.4 | 89.3 |
-| 4 | 125.3 | 152.7 | 153.0 |
-| 8 | 213.0 | 276.1 | 279.4 |
-| 16 | 369.1 | 466.6 | 464.4 |
-| 32 | 608.2 | 745.9 | 743.1 |
-| 64 | 835.6 | 1064.2 | 1046.6 |
-| 128 | 1001.0 | 1257.5 | 1226.2 |
-| 256 | 1065.2 | 1346.3 | 1271.5 |
+| M | IQ2R v3 | IQ2R v3 (one launch per shard, earlier) | MXFP4 A4W4 | MXFP4 A8W4 |
+|---|---|---|---|---|
+| 1 | 47.7 | 55.8 | 55.6 | 55.7 |
+| 2 | 74.7 | 74.5 | 88.4 | 89.3 |
+| 4 | 119.0 | 125.3 | 152.7 | 153.0 |
+| 8 | 205.4 | 213.0 | 276.1 | 279.4 |
+| 16 | 355.0 | 369.1 | 466.6 | 464.4 |
+| 32 | 583.7 | 608.2 | 745.9 | 743.1 |
+| 64 | 798.2 | 835.6 | 1064.2 | 1046.6 |
+| 128 | 959.6 | 1001.0 | 1257.5 | 1226.2 |
+| 256 | 1008.1 | 1065.2 | 1346.3 | 1271.5 |
 
 MXFP4 does not serve GLM-5.3-Flash on one MI350P: its routed experts alone are ~162 GB.
 
