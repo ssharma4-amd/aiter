@@ -51,23 +51,25 @@ One GLM-5.3-Flash MoE layer at TP1, synthetic weights, routed experts only, CUDA
 experts read from HBM (us). IQ2R v3 with the tuned rows; MXFP4 with aiter's default kernels (there are no
 128-CU MXFP4 rows for these shapes).
 
-| M | IQ2R v3 | IQ2R v3 (one launch per shard, earlier) | MXFP4 A4W4 | MXFP4 A8W4 |
+| M | IQ2R v3 | MXFP4 A4W4 (128-CU rows) | MXFP4 A4W4 (default kernels) | MXFP4 A8W4 (default kernels) |
 |---|---|---|---|---|
-| 1 | 47.7 | 55.8 | 55.6 | 55.7 |
-| 2 | 74.7 | 74.5 | 88.4 | 89.3 |
-| 4 | 119.0 | 125.3 | 152.7 | 153.0 |
-| 8 | 205.4 | 213.0 | 276.1 | 279.4 |
-| 16 | 355.0 | 369.1 | 466.6 | 464.4 |
-| 32 | 583.7 | 608.2 | 745.9 | 743.1 |
-| 64 | 798.2 | 835.6 | 1064.2 | 1046.6 |
-| 128 | 959.6 | 1001.0 | 1257.5 | 1226.2 |
-| 256 | 1008.1 | 1065.2 | 1346.3 | 1271.5 |
+| 1 | 47.7 | 51.1 | 55.6 | 55.7 |
+| 2 | 74.7 | 81.4 | 88.4 | 89.3 |
+| 4 | 119.0 | 136.7 | 152.7 | 153.0 |
+| 8 | 205.4 | 248.4 | 276.1 | 279.4 |
+| 16 | 355.0 | 417.2 | 466.6 | 464.4 |
+| 32 | 583.7 | 659.3 | 745.9 | 743.1 |
+| 64 | 798.2 | 955.8 | 1064.2 | 1046.6 |
+| 128 | 959.6 | 1127.9 | 1257.5 | 1226.2 |
+| 256 | 1008.1 | 1204.6 | 1346.3 | 1271.5 |
+
+IQ2R v3 is 1.07-1.21x faster than MXFP4 with its 128-CU rows (`model_configs/glm53_fp4_tuned_fmoe.csv`).
 
 MXFP4 does not serve GLM-5.3-Flash on one MI350P: its routed experts alone are ~162 GB.
 
 GLM-5.3-Flash IQ2R v3 serving on one MI350P at TP1 (ATOM `benchmark_serving`, 1024 in / 1024 out,
-FP8 KV, with the `gfx950,128` IQ2R, BF16 GEMM and FP8 block-scale GEMM rows): 75.2 output tok/s at
-concurrency 1 (TPOT 13.1 ms), 250.7 at 4, 645.3 at 16, 1344.0 at 64. See ATOM's
+FP8 KV, with the `gfx950,128` IQ2R, BF16 GEMM and FP8 block-scale GEMM rows): 80.4 output tok/s at
+concurrency 1 (TPOT 12.3 ms), 256.2 at 4, 670.9 at 16, 1380.1 at 64, with ATOM's low-rank KDA gate. See ATOM's
 `recipes/GLM-5.3-Flash-IQ2R-MI350P.md`.
 
 GLM-5.3-Flash's BF16 (`glm53_flash_bf16_tuned_gemm.csv`) and FP8 block-scale
