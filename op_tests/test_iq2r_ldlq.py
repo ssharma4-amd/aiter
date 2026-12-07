@@ -12,6 +12,7 @@ from aiter.ops.iq2r_v2 import (
     iq2r_v2_encode,
     iq2r_v2_ldlq,
     iq2r_v2_ldlq_factor,
+    iq2r_v2_ldlq_v4,
     iq2r_v2_materialize,
     iq2r_v2_seed_codebook,
     iq2r_v2_write_auxiliary,
@@ -125,3 +126,68 @@ def test_ldlq_rejects_mismatched_shapes():
         iq2r_v2_ldlq(
             weight, enc, book, iq2r_v2_ldlq_factor(torch.eye(256)), LEVELS, batch=12
         )
+
+
+# --------------------------------------------------------------------------
+# LDLQ v4: level search and codebook rounds (iq2r_v2_ldlq_v4)
+# --------------------------------------------------------------------------
+
+
+def _damped(hessian, damp=1.0):
+    h = hessian.double()
+    return h + damp * h.diagonal().mean() * torch.eye(h.shape[0], dtype=h.dtype)
+
+
+def test_ldlq_v4_sweep_cost_is_the_damped_output_error():
+    """The sweep's summed local costs equal trace(dW H_d dW^T) for the damped H it was built from."""
+    from aiter.ops.iq2r_v2 import _ldlq_level_sweep
+
+    weight, book, enc = _problem(32, 512, 1024, 3)
+    hessian = _correlated_hessian(512, 4)
+    factor = iq2r_v2_ldlq_factor(hessian)
+    _, _, _, recon, cost, _, _ = _ldlq_level_sweep(weight, enc.d, book, factor, LEVELS)
+    delta = (recon - weight).double()
+    exact = float(((delta @ _damped(hessian)) * delta).sum())
+    assert abs(cost - exact) <= 1e-3 * exact
+
+
+@pytest.mark.parametrize("entries", [512, 1024])
+def test_ldlq_v4_beats_v3_on_the_output_error(entries):
+    weight, book, enc = _problem(64, 1024, entries, 5)
+    hessian = _correlated_hessian(1024, 6)
+    factor = iq2r_v2_ldlq_factor(hessian)
+    v3 = iq2r_v2_ldlq(weight, enc, book, factor, LEVELS)
+    _, v4 = iq2r_v2_ldlq_v4(weight, enc, book, factor, LEVELS)
+    assert _output_error(weight, v4.reconstruction, hessian) < _output_error(
+        weight, v3.reconstruction, hessian
+    )
+
+
+def test_ldlq_v4_codebook_rounds_never_raise_the_sweep_cost():
+    from aiter.ops.iq2r_v2 import _ldlq_level_sweep
+
+    weight, book, enc = _problem(32, 1024, 1024, 7)
+    factor = iq2r_v2_ldlq_factor(_correlated_hessian(1024, 8))
+    base = _ldlq_level_sweep(weight, enc.d, book, factor, LEVELS)[4]
+    for rounds in (1, 3):
+        kept, out = iq2r_v2_ldlq_v4(weight, enc, book, factor, LEVELS, rounds=rounds)
+        after = _ldlq_level_sweep(weight, out.d, kept, factor, LEVELS)[4]
+        assert after <= base * (1 + 1e-6)
+
+
+@pytest.mark.parametrize("entries", [512, 1024])
+def test_ldlq_v4_records_round_trip(entries):
+    """v4 keeps the format: valid codebook bytes, d unchanged, records decode bit for bit."""
+    from aiter.ops.iq2r_v2 import iq2r_v2_check_codebook
+
+    weight, book, enc = _problem(32, 512, entries, 9)
+    factor = iq2r_v2_ldlq_factor(_correlated_hessian(512, 10))
+    kept, out = iq2r_v2_ldlq_v4(weight, enc, book, factor, LEVELS)
+    iq2r_v2_check_codebook(kept)
+    assert torch.equal(out.d, enc.d)
+    assert torch.equal(out.negative, out.reconstruction < 0)
+    n, k = weight.shape
+    data = iq2r_v2_write_data(out.indices, out.negative, out.levels, LEVELS, entries)
+    aux = iq2r_v2_write_auxiliary(kept[None], out.d, (1.0, 1.0))
+    decoded = iq2r_v2_materialize(data, aux, n, k, LEVELS, codebook_entries=entries)
+    assert torch.equal(decoded, out.reconstruction)

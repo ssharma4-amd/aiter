@@ -67,16 +67,16 @@ from .iq2r_format import (
     IQ2R_ATOM_TWO_RECORDS_OFFSET,
     IQ2R_ATOMS_PER_TRIPLET,
     IQ2R_CODEBOOK_ENTRIES,
+    IQ2R_GROUP_BYTES,
     IQ2R_LANE_RECORD_BYTES,
     IQ2R_N_BLOCKS_PER_GROUP,
     IQ2R_SCALE_BLOCK,
     IQ2R_TILE_N,
-    IQ2R_VECTOR_SIZE,
     IQ2R_TRIPLET_BYTES,
+    IQ2R_VECTOR_SIZE,
     IQ2R_WIDE_CODEBOOK_ENTRIES,
     IQ2R_WIDE_EXT_OFFSET,
     IQ2R_WIDE_TENTH_BYTE,
-    IQ2R_GROUP_BYTES,
     iq2r_data_bytes,
     iq2r_index_bits,
     iq2r_k_tiles,
@@ -671,6 +671,205 @@ def iq2r_v2_ldlq(
         d=encoding.d.clone(),
         reconstruction=reconstruction,
         cost=cost,
+    )
+
+
+# --------------------------------------------------------------------------
+# LDLQ v4: the levels and the codebook chosen with H too
+# --------------------------------------------------------------------------
+#
+# LDLQ's error splits into one local term per group: with t_j the target of
+# vector j after the earlier errors were pushed onto it,
+#
+#     trace(dW H dW^T) = sum_j || (t_j - q_j) inv(U_jj) ||^2
+#
+# (U the upper Cholesky factor of the damped H^-1). v4 uses that local cost
+# for two decisions the plain sweep inherits from the importance-weighted
+# encoder:
+#
+# - level search: each 32-weight group tries its 16 levels on its moved
+#   targets (a 4-vector mini-sweep per level) and keeps the level with the
+#   lowest local cost; d stays as encoded;
+# - codebook rounds: the codebook is re-fitted to the moved targets each
+#   vector was quantized against (weights: the diagonal of the local metric
+#   inv(U_jj) inv(U_jj)^T), and a round is kept only if the sweep's total
+#   local cost drops. Entries stay in IQ2R_V2_CODEBOOK_MIN..the seed maximum.
+#
+# Format, bits and kernels are unchanged.
+
+IQ2R_V2_LDLQ_V4_ROUNDS = 3
+
+
+@torch.no_grad()
+def _ldlq_level_sweep(
+    weight: Tensor,
+    d: Tensor,
+    codebook: Tensor,
+    factor: IQ2RV2LdlqFactor,
+    levels: IQ2RV2Levels,
+):
+    """One sweep over K in 256-column blocks with the 16-level search per group.
+
+    Returns (indices [N, K/8], negative [N, K], group levels [N, K/32] uint8,
+    reconstruction [N, K], total local cost, |target| [N, K] at pick time,
+    plain-codeword scale [N, K/8]).
+    """
+
+    n, k = weight.shape
+    device = weight.device
+    classes = levels.classes
+    copies = iq2r_v2_codebook_copies(codebook, levels).to(device)  # [C, E, 8]
+    norms = copies.square().sum(-1)  # [C, E]
+    multipliers = torch.tensor(levels.multipliers, device=device)
+    all_levels = torch.arange(16, device=device)
+    all_classes = all_levels % classes
+    book_t = copies[all_classes].transpose(1, 2).contiguous()  # [16, 8, E]
+    level_norms = norms[all_classes]  # [16, E]
+    u = factor.u.to(device)
+    block_inverses = factor.block_inverses.to(device)
+    exponent = (d.float() - 127).repeat_interleave(8, dim=1)  # [N, K/32]
+    rows = torch.arange(n, device=device)
+
+    target = weight.float().clone()
+    reconstruction = torch.empty_like(target)
+    negative = torch.empty(n, k, dtype=torch.bool, device=device)
+    indices = torch.empty(n, k // IQ2R_VECTOR_SIZE, dtype=torch.int64, device=device)
+    group_levels = torch.empty(
+        n, k // IQ2R_SCALE_BLOCK, dtype=torch.long, device=device
+    )
+    picked = torch.empty_like(target)
+    scales = torch.empty(n, k // IQ2R_VECTOR_SIZE, device=device)
+    cost = torch.zeros(n, dtype=torch.float64, device=device)
+    for b0 in range(0, k, IQ2R_V2_D_BLOCK):
+        block = target[:, b0 : b0 + IQ2R_V2_D_BLOCK].clone()
+        errors = torch.empty_like(block)
+        for g in range(IQ2R_V2_D_BLOCK // IQ2R_SCALE_BLOCK):
+            c0 = b0 + g * IQ2R_SCALE_BLOCK
+            gi = c0 // IQ2R_SCALE_BLOCK
+            r0 = c0 - b0
+            scale = torch.exp2(
+                exponent[:, gi][None] + (all_levels // classes).float()[:, None]
+            )  # [16, N]
+            t32 = block[:, r0 : r0 + IQ2R_SCALE_BLOCK][None].expand(16, -1, -1).clone()
+            q32 = torch.empty_like(t32)
+            e32 = torch.empty_like(t32)
+            idx4 = torch.empty(16, n, 4, dtype=torch.int64, device=device)
+            group_cost = torch.zeros(16, n, device=device)
+            for v in range(4):
+                col = c0 + IQ2R_VECTOR_SIZE * v
+                j = col // IQ2R_VECTOR_SIZE
+                t = t32[:, :, 8 * v : 8 * v + 8]
+                magnitude = t.abs() / scale[..., None]
+                score = level_norms[:, None, :] - 2 * torch.bmm(magnitude, book_t)
+                index = score.argmin(-1)  # [16, N]
+                q = copies[all_classes[:, None], index] * scale[..., None]
+                q = torch.where(t < 0, -q, q)
+                e = (t - q) @ block_inverses[j]
+                group_cost += e.square().sum(-1)
+                q32[:, :, 8 * v : 8 * v + 8] = q
+                e32[:, :, 8 * v : 8 * v + 8] = e
+                idx4[:, :, v] = index
+                if v < 3:
+                    t32[:, :, 8 * v + 8 :] -= (
+                        e @ u[col : col + 8, col + 8 : c0 + IQ2R_SCALE_BLOCK]
+                    )
+            best = group_cost.argmin(0)  # first minimum
+            q = q32[best, rows]
+            e = e32[best, rows]
+            t = t32[best, rows]
+            sl = slice(c0, c0 + IQ2R_SCALE_BLOCK)
+            reconstruction[:, sl] = q
+            negative[:, sl] = t < 0
+            picked[:, sl] = t.abs()
+            indices[:, gi * 4 : gi * 4 + 4] = idx4[best, rows]
+            group_levels[:, gi] = best
+            level_scale = torch.exp2(exponent[:, gi] + (best // classes).float())
+            scales[:, gi * 4 : gi * 4 + 4] = (
+                level_scale * multipliers[best % classes]
+            )[:, None]
+            cost += group_cost[best, rows].double()
+            errors[:, r0 : r0 + IQ2R_SCALE_BLOCK] = e
+            if r0 + IQ2R_SCALE_BLOCK < IQ2R_V2_D_BLOCK:
+                block[:, r0 + IQ2R_SCALE_BLOCK :] -= (
+                    e @ u[sl, c0 + IQ2R_SCALE_BLOCK : b0 + IQ2R_V2_D_BLOCK]
+                )
+        if b0 + IQ2R_V2_D_BLOCK < k:
+            target[:, b0 + IQ2R_V2_D_BLOCK :] -= (
+                errors @ u[b0 : b0 + IQ2R_V2_D_BLOCK, b0 + IQ2R_V2_D_BLOCK :]
+            )
+    return (
+        indices,
+        negative,
+        group_levels.to(torch.uint8),
+        reconstruction,
+        float(cost.sum()),
+        picked,
+        scales,
+    )
+
+
+@torch.no_grad()
+def iq2r_v2_ldlq_v4(
+    weight: Tensor,
+    encoding: IQ2RV2Encoding,
+    codebook: Tensor,
+    factor: IQ2RV2LdlqFactor,
+    levels: IQ2RV2Levels = IQ2R_V2_LEVELS_C4,
+    *,
+    rounds: int = IQ2R_V2_LDLQ_V4_ROUNDS,
+) -> tuple[Tensor, IQ2RV2Encoding]:
+    """LDLQ with the level search and the codebook rounds (see the section comment).
+
+    ``encoding`` supplies ``d`` (kept); its levels and indices are re-chosen.
+    Returns ``(codebook, encoding)``: the kept codebook and ``weight``'s
+    encoding with it; ``cost`` is the encoding's unweighted squared error.
+    """
+
+    n, k = weight.shape
+    if k % IQ2R_V2_D_BLOCK:
+        raise ValueError("LDLQ v4 needs K to be a multiple of 256")
+    if factor.u.shape != (k, k):
+        raise ValueError("the LDLQ factor does not match the weight's K")
+    device = weight.device
+    pin = float(iq2r_v2_seed_codebook(device, codebook.shape[0]).max())
+    inverses = factor.block_inverses.to(device)
+    metric = (inverses @ inverses.transpose(1, 2)).diagonal(dim1=1, dim2=2)  # [K/8, 8]
+    book = codebook.float().to(device)
+    sweep = _ldlq_level_sweep(weight, encoding.d, book, factor, levels)
+    for _ in range(rounds):
+        _, _, _, _, cost, picked, scales = sweep
+        vectors = picked.reshape(-1, IQ2R_VECTOR_SIZE)
+        scale = scales.reshape(-1)
+        index = sweep[0].reshape(-1)
+        w = metric.repeat(n, 1).double()
+        # float64 sums: the scatter's order then cannot move an entry across
+        # an E4M3 rounding boundary, so the encode is reproducible on GPU
+        numerator = book.new_zeros(book.shape, dtype=torch.float64).index_add_(
+            0, index, w * (scale[:, None] * vectors).double()
+        )
+        denominator = book.new_zeros(book.shape, dtype=torch.float64).index_add_(
+            0, index, w * scale[:, None].double().square()
+        )
+        occupied = denominator > 0
+        candidate = torch.where(
+            occupied,
+            (numerator / torch.where(occupied, denominator, 1.0)).float(),
+            book,
+        )
+        candidate = _e4m3(candidate.clamp(IQ2R_V2_CODEBOOK_MIN, pin)).contiguous()
+        trial = _ldlq_level_sweep(weight, encoding.d, candidate, factor, levels)
+        if trial[4] >= cost:
+            break
+        book, sweep = candidate, trial
+    indices, negative, group_levels, reconstruction = sweep[:4]
+    error = float((weight.double() - reconstruction.double()).square().sum())
+    return book.contiguous(), IQ2RV2Encoding(
+        indices=indices,
+        negative=negative,
+        levels=group_levels,
+        d=encoding.d.clone(),
+        reconstruction=reconstruction,
+        cost=error,
     )
 
 
