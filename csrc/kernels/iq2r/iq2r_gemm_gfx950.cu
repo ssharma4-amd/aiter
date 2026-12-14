@@ -34,6 +34,8 @@ constexpr int kGroupBytes          = 3584;
 // aiter/ops/iq2r_format.py.
 constexpr int kWideSlabBytes       = 7296;
 constexpr int kWideExtOffset       = 7168;
+constexpr int kV5TripletBytes      = 1920;
+constexpr int kV5QuadBytes         = 2560;
 
 // Byte offset of the triplet of ``n_block`` (a multiple of 3) and K tile
 // ``k_tile``, of a matrix with KT K tiles. For 512 entries it is affine in the
@@ -41,9 +43,11 @@ constexpr int kWideExtOffset       = 7168;
 template<int KT,int Entries>
 __device__ __forceinline__ int glm53_ws_source_base(int n_block,int k_tile)
 {
-    static_assert(Entries==512 || Entries==1024, "IQ2R codebooks have 512 or 1024 entries");
+    static_assert(Entries==512 || Entries==1024 || Entries==64, "IQ2R codebooks have 64, 512 or 1024 entries");
     const uint32_t n=static_cast<uint32_t>(n_block),k=static_cast<uint32_t>(k_tile);
-    if constexpr(Entries==1024)
+    if constexpr(Entries==64)
+        return static_cast<int>(((n/kAtomsPerTriplet)*KT+k)*kV5TripletBytes);
+    else if constexpr(Entries==1024)
         return static_cast<int>(((n/kNBlocksPerGroup)*(KT/2)+k/2)*kWideSlabBytes+(k&1)*kGroupBytes+
                                 ((n%kNBlocksPerGroup)/kAtomsPerTriplet)*kTripletBytes);
     else
@@ -138,6 +142,7 @@ __device__ __forceinline__ void iq2r_triplet_mfma(
             opus::number<2>{});
 }
 
+template<int Entries = 512>
 __device__ __forceinline__ IQ2RCompressedTriplet
 iq2r_load_compact_triplet(const uint8_t* data, int source_base, int lane)
 {
@@ -149,15 +154,20 @@ iq2r_load_compact_triplet(const uint8_t* data, int source_base, int lane)
     result.third.x = load_u32(third);
     result.third.y = load_u32(third + 4);
     result.third.z = load_u32(third + 8);
-    result.third.w = 0;
+    if constexpr(Entries == 64)
+        result.third.w = *reinterpret_cast<const uint16_t*>(data + source_base + 1792 + lane * 2);
+    else
+        result.third.w = 0;
     return result;
 }
 
 int64_t expected_data_bytes(int64_t n, int64_t k, int entries)
 {
     const int64_t n_blocks = n / kTileN;
-    const int64_t physical_n_blocks = ((n_blocks + 5) / 6) * 6;
     const int64_t k_tiles = (k + kTileK - 1) / kTileK;
+    if(entries == 64)
+        return (n_blocks / 3) * k_tiles * kV5TripletBytes;
+    const int64_t physical_n_blocks = ((n_blocks + 5) / 6) * 6;
     return (physical_n_blocks / 6) * (entries == 1024 ? k_tiles / 2 * kWideSlabBytes : k_tiles * kGroupBytes);
 }
 
@@ -168,7 +178,7 @@ constexpr int kQuadBytes=2304;
 // Bytes per K tile of a packed gate/up quad: two pair blocks, the metadata
 // block and, for 1,024 entries, the 16-bit extra words.
 template<int Entries>
-constexpr int iq2r_quad_bytes() { return Entries==1024 ? 2432 : kQuadBytes; }
+constexpr int iq2r_quad_bytes() { return Entries==64 ? kV5QuadBytes : Entries==1024 ? 2432 : kQuadBytes; }
 
 // 1,024 entries: each six-tile K slice of a quad (one decode-gate wave's)
 // stores its six 2304-byte tiles, then a 12-byte tenth-bit word per lane
@@ -181,7 +191,9 @@ constexpr int kQuadSliceExtOffset=kQuadSliceTiles*kQuadBytes;
 template<int Entries>
 __device__ __forceinline__ int iq2r_quad_offset(int n_tile,int kt)
 {
-    if constexpr(Entries==1024)
+    if constexpr(Entries==64)
+        return (n_tile*48+kt)*kV5QuadBytes;
+    else if constexpr(Entries==1024)
         return n_tile*48*2432+(kt/kQuadSliceTiles)*kQuadSliceBytes+(kt%kQuadSliceTiles)*kQuadBytes;
     else
         return (n_tile*48+kt)*kQuadBytes;
@@ -199,6 +211,13 @@ __device__ iq2r_scheduled_i32x3 iq2r_scheduled_load_dwordx3(opus::i32x4_t, int, 
 __device__ opus::i32x4_t iq2r_scheduled_load_dwordx4(opus::i32x4_t, int, int, int)
     __asm("llvm.amdgcn.raw.buffer.load.v4i32");
 
+using iq2r_scheduled_i32x2 = int __attribute__((ext_vector_type(2)));
+__device__ iq2r_scheduled_i32x2 iq2r_scheduled_load_dwordx2(opus::i32x4_t, int, int, int)
+    __asm("llvm.amdgcn.raw.buffer.load.v2i32");
+__device__ unsigned short iq2r_buffer_load_u16(opus::i32x4_t, int, int, int)
+    __asm("llvm.amdgcn.raw.buffer.load.i16");
+
+template<int Entries = 512>
 __device__ __forceinline__ IQ2RCompressedTriplet iq2r_scheduled_load_compact_uniform(
     const uint8_t* data, int data_bytes, int base, int lane)
 {
@@ -212,7 +231,8 @@ __device__ __forceinline__ IQ2RCompressedTriplet iq2r_scheduled_load_compact_uni
     IQ2RCompressedTriplet out;
     out.paired = __builtin_bit_cast(uint4, iq2r_scheduled_load_dwordx4(rsrc, lane*16, scalar_base, 2));
     const auto third = iq2r_scheduled_load_dwordx3(rsrc, lane*12+kAtomTwoOffset, scalar_base, 2);
-    out.third = make_uint4(third[0], third[1], third[2], 0);
+    const uint32_t w = Entries == 64 ? static_cast<uint32_t>(iq2r_buffer_load_u16(rsrc, lane*2+1792, scalar_base, 2)) : 0u;
+    out.third = make_uint4(third[0], third[1], third[2], w);
     asm volatile("" ::: "memory");
     return out;
 }
@@ -248,8 +268,17 @@ __device__ __forceinline__ IQ2RCompressedQuad iq2r_scheduled_load_quad(
     IQ2RCompressedQuad out;
     out.first=__builtin_bit_cast(uint4,iq2r_scheduled_load_dwordx4(rsrc,lane*16,sb,Policy));
     out.second=__builtin_bit_cast(uint4,iq2r_scheduled_load_dwordx4(rsrc,lane*16+1024,sb,Policy));
-    out.metadata=iq2r_scheduled_buffer_load1(rsrc,lane*4+2048,sb,Policy);
-    out.ext=0;
+    if constexpr(Entries==64)
+    {
+        const auto hi=iq2r_scheduled_load_dwordx2(rsrc,lane*8+2048,sb,Policy);
+        out.metadata=static_cast<uint32_t>(hi[0]);
+        out.ext=static_cast<uint32_t>(hi[1]);
+    }
+    else
+    {
+        out.metadata=iq2r_scheduled_buffer_load1(rsrc,lane*4+2048,sb,Policy);
+        out.ext=0;
+    }
     asm volatile("" ::: "memory");
     return out;
 }
@@ -311,10 +340,7 @@ template<int Classes,int Entries>
 __device__ __forceinline__ IQ2RLevels iq2r_levels(uint32_t metadata,uint32_t or_bits=0u)
 {
     constexpr uint32_t mask=static_cast<uint32_t>(Classes-1)*0x10101010u;
-    // permlane16_swap(x, x) -> rows (x0,x0,x2,x2), (x1,x1,x3,x3). Masking
-    // first is one mask for both rows; or_bits may depend on lane % 16
-    // only, which the swap keeps.
-    const uint32_t bits=((metadata&mask)<<(Entries==1024 ? 1 : 0))|or_bits;
+    const uint32_t bits=(Entries==64 ? ((metadata&mask)>>4) : ((metadata&mask)<<(Entries==1024 ? 1 : 0)))|or_bits;
     const auto rows=__builtin_amdgcn_permlane16_swap(bits,bits,false,true);
     return {static_cast<uint32_t>(rows[0]),static_cast<uint32_t>(rows[1])};
 }
@@ -345,12 +371,121 @@ __device__ __forceinline__ uint32_t iq2r_scale_b(uint32_t bases,uint32_t metadat
     return (iq2r_scale_bytes<Classes>(bases,metadata)>>(atom*8))&255u;
 }
 
-// Codebook words a packed auxiliary holds: Classes copies of the book.
+// Codebook words (uint64_t) a packed auxiliary holds: Classes copies of the book.
 template<int Classes,int Entries>
 constexpr int iq2r_codebook_words()
 {
-    static_assert(Entries==512 || Entries==1024, "IQ2R codebooks have 512 or 1024 entries");
-    return Classes*Entries;
+    static_assert(Entries==512 || Entries==1024 || Entries==64, "IQ2R codebooks have 64, 512 or 1024 entries");
+    return Entries==64 ? 128 : (Classes*Entries);
+}
+
+// Constant 1 KiB parity-sign LUT in global constant memory (L1/scalar-cached,
+// zero LDS contention with the codebook!).
+__device__ __constant__ uint64_t kV5SignLut[128] = {
+    0x0000000000000000ULL, 0x8000000000000080ULL, 0x8000000000008000ULL, 0x0000000000008080ULL,
+    0x8000000000800000ULL, 0x0000000000800080ULL, 0x0000000000808000ULL, 0x8000000000808080ULL,
+    0x8000000080000000ULL, 0x0000000080000080ULL, 0x0000000080008000ULL, 0x8000000080008080ULL,
+    0x0000000080800000ULL, 0x8000000080800080ULL, 0x8000000080808000ULL, 0x0000000080808080ULL,
+    0x8000008000000000ULL, 0x0000008000000080ULL, 0x0000008000008000ULL, 0x8000008000008080ULL,
+    0x0000008000800000ULL, 0x8000008000800080ULL, 0x8000008000808000ULL, 0x0000008000808080ULL,
+    0x0000008080000000ULL, 0x8000008080000080ULL, 0x8000008080008000ULL, 0x0000008080008080ULL,
+    0x8000008080800000ULL, 0x0000008080800080ULL, 0x0000008080808000ULL, 0x8000008080808080ULL,
+    0x8000800000000000ULL, 0x0000800000000080ULL, 0x0000800000008000ULL, 0x8000800000008080ULL,
+    0x0000800000800000ULL, 0x8000800000800080ULL, 0x8000800000808000ULL, 0x0000800000808080ULL,
+    0x0000800080000000ULL, 0x8000800080000080ULL, 0x8000800080008000ULL, 0x0000800080008080ULL,
+    0x8000800080800000ULL, 0x0000800080800080ULL, 0x0000800080808000ULL, 0x8000800080808080ULL,
+    0x0000808000000000ULL, 0x8000808000000080ULL, 0x8000808000008000ULL, 0x0000808000008080ULL,
+    0x8000808000800000ULL, 0x0000808000800080ULL, 0x0000808000808000ULL, 0x8000808000808080ULL,
+    0x8000808080000000ULL, 0x0000808080000080ULL, 0x0000808080008000ULL, 0x8000808080008080ULL,
+    0x0000808080800000ULL, 0x8000808080800080ULL, 0x8000808080808000ULL, 0x0000808080808080ULL,
+    0x8080000000000000ULL, 0x0080000000000080ULL, 0x0080000000008000ULL, 0x8080000000008080ULL,
+    0x0080000000800000ULL, 0x8080000000800080ULL, 0x8080000000808000ULL, 0x0080000000808080ULL,
+    0x0080000080000000ULL, 0x8080000080000080ULL, 0x8080000080008000ULL, 0x0080000080008080ULL,
+    0x8080000080800000ULL, 0x0080000080800080ULL, 0x0080000080808000ULL, 0x8080000080808080ULL,
+    0x0080008000000000ULL, 0x8080008000000080ULL, 0x8080008000008000ULL, 0x0080008000008080ULL,
+    0x8080008000800000ULL, 0x0080008000800080ULL, 0x0080008000808000ULL, 0x8080008000808080ULL,
+    0x8080008080000000ULL, 0x0080008080000080ULL, 0x0080008080008000ULL, 0x8080008080008080ULL,
+    0x0080008080800000ULL, 0x8080008080800080ULL, 0x8080008080808000ULL, 0x0080008080808080ULL,
+    0x0080800000000000ULL, 0x8080800000000080ULL, 0x8080800000008000ULL, 0x0080800000008080ULL,
+    0x8080800000800000ULL, 0x0080800000800080ULL, 0x0080800000808000ULL, 0x8080800000808080ULL,
+    0x8080800080000000ULL, 0x0080800080000080ULL, 0x0080800080008000ULL, 0x8080800080008080ULL,
+    0x0080800080800000ULL, 0x8080800080800080ULL, 0x8080800080808000ULL, 0x0080800080808080ULL,
+    0x8080808000000000ULL, 0x0080808000000080ULL, 0x0080808000008000ULL, 0x8080808000008080ULL,
+    0x0080808000800000ULL, 0x8080808000800080ULL, 0x8080808000808000ULL, 0x0080808000808080ULL,
+    0x0080808080000000ULL, 0x8080808080000080ULL, 0x8080808080008000ULL, 0x0080808080008080ULL,
+    0x8080808080800000ULL, 0x0080808080800080ULL, 0x0080808080808000ULL, 0x8080808080808080ULL,
+};
+
+__device__ __forceinline__ uint32_t iq2r_v5_unpack_lev4(uint32_t m)
+{
+    const uint32_t a = (m & 0x80808080u) | ((m & 0x20202020u) << 1);
+    const uint32_t b = ((m & 0x08080808u) << 2) | ((m & 0x02020202u) << 3);
+    return a | b;
+}
+
+__device__ __forceinline__ uint32_t iq2r_v5_quad_metadata(const IQ2RCompressedQuad& q)
+{
+    const uint32_t m01 = __builtin_amdgcn_perm(q.first.w, q.first.y, 0x0c0c0703u);
+    const uint32_t m23 = __builtin_amdgcn_perm(q.second.w, q.second.y, 0x07030c0cu);
+    return iq2r_v5_unpack_lev4(m01 | m23);
+}
+
+__device__ __forceinline__ uint32_t iq2r_v5_triplet_metadata(const IQ2RCompressedTriplet& t)
+{
+    const uint32_t m01 = __builtin_amdgcn_perm(t.paired.w, t.paired.y, 0x0c0c0703u);
+    const uint32_t m2  = (t.third.y >> 8) & 0x00FF0000u;
+    return iq2r_v5_unpack_lev4(m01 | m2) & 0x00F0F0F0u;
+}
+
+template<int Entries>
+__device__ __forceinline__ uint32_t iq2r_triplet_meta(const IQ2RCompressedTriplet& t)
+{
+    if constexpr(Entries == 64) return iq2r_v5_triplet_metadata(t);
+    else return t.third.z;
+}
+
+__device__ __forceinline__ uint32_t iq2r_v5_reconstruct_signs(uint32_t signs_lev)
+{
+    uint32_t p = (signs_lev ^ (signs_lev >> 8) ^ (signs_lev >> 16)) & 0xFFu;
+    p ^= (p >> 1);
+    const uint32_t b3_even = (signs_lev >> 24) & 0x55u;
+    const uint32_t parity_odd = ((p ^ b3_even) & 0x55u) << 25;
+    return (signs_lev & 0x55FFFFFFu) | parity_odd;
+}
+
+__device__ __forceinline__ opus::i32x8_t iq2r_v5_decode_atom(
+    uint32_t idx_lo, uint32_t signs_lev, uint32_t idx_hi,
+    const uint32_t* book0, const uint32_t* book1, const uint64_t* /*unused*/)
+{
+    union { opus::i32x8_t words; uint64_t cw[4]; uint32_t w[8]; } out;
+    out.w[0] = book0[idx_lo & 63u];
+    out.w[1] = book0[(idx_lo >> 6) & 63u];
+    out.w[2] = book0[(idx_lo >> 12) & 63u];
+    out.w[3] = book0[(idx_lo >> 18) & 63u];
+    out.w[4] = book1[(idx_lo >> 24) & 63u];
+    out.w[5] = book1[(idx_lo >> 30) | ((idx_hi & 15u) << 2)];
+    out.w[6] = book1[(idx_hi >> 4) & 63u];
+    out.w[7] = book1[(idx_hi >> 10) & 63u];
+    const uint32_t full_signs = iq2r_v5_reconstruct_signs(signs_lev);
+    uint32_t s_lo;
+    asm volatile("v_lshlrev_b32 %0, 1, %1" : "=v"(s_lo) : "v"(full_signs));
+    const uint64_t sp = (static_cast<uint64_t>(full_signs) << 32) | s_lo;
+    auto apply_cw = [](uint64_t mag, uint64_t sign_pair, int shift) -> uint64_t {
+        uint64_t aligned = shift ? (sign_pair << shift) : sign_pair;
+        uint32_t lo, hi;
+        asm volatile(
+            "v_and_or_b32 %0, %2, %4, %3\n\t"
+            "v_and_or_b32 %1, %5, %4, %6\n\t"
+            : "=&v"(lo), "=&v"(hi)
+            : "v"(static_cast<uint32_t>(aligned)), "v"(static_cast<uint32_t>(mag)), "s"(0x80808080u),
+              "v"(static_cast<uint32_t>(aligned >> 32)), "v"(static_cast<uint32_t>(mag >> 32)));
+        return (static_cast<uint64_t>(hi) << 32) | lo;
+    };
+    out.cw[0] = apply_cw(out.cw[0], sp, 6);
+    out.cw[1] = apply_cw(out.cw[1], sp, 4);
+    out.cw[2] = apply_cw(out.cw[2], sp, 2);
+    out.cw[3] = apply_cw(out.cw[3], sp, 0);
+    return out.words;
 }
 
 // Index of ``codeword`` (0-3) of an atom from its packed indices: ``lows``
@@ -371,6 +506,16 @@ __device__ __forceinline__ uint32_t iq2r_atom_index(uint32_t lows,uint32_t highs
 template<int Words,int Waves>
 __device__ __forceinline__ void iq2r_stage_codebook_async(uint64_t* lds,const uint8_t* aux,int wave,int lane)
 {
+    if constexpr(Words==128)
+    {
+        opus::gmem<uint8_t> buffer(aux,1024u);
+        wave=__builtin_amdgcn_readfirstlane(wave);
+        if(wave==0)
+            buffer.template async_load<16>(reinterpret_cast<uint8_t*>(lds),lane*16,0,
+                                           opus::number<0>{},opus::number<0>{});
+        asm volatile("" ::: "memory");
+        return;
+    }
     constexpr int Chunks=Words*8/1024;
     opus::gmem<uint8_t> buffer(aux,static_cast<unsigned int>(Words*8));
     wave=__builtin_amdgcn_readfirstlane(wave);
@@ -434,7 +579,7 @@ template<int Threads,int Entries>
 struct IQ2RV2BookBase
 {
     static_assert(Threads==256 || Threads==512);
-    static constexpr int Bytes=Entries*8/Threads;
+    static constexpr int Bytes=Entries==64 ? 16 : (Entries*8/Threads);
     using Unit=std::conditional_t<(Bytes>=16),uint4,uint2>;
     static constexpr int Units=Bytes/static_cast<int>(sizeof(Unit));
     Unit units[Units];
@@ -445,9 +590,17 @@ __device__ __forceinline__ IQ2RV2BookBase<Threads,Entries> iq2r_v2_book_base_loa
 {
     using Base=IQ2RV2BookBase<Threads,Entries>;
     Base base;
+    if constexpr(Entries==64)
+    {
+        if(thread<64)
+            base.units[0]=reinterpret_cast<const uint4*>(aux)[thread];
+    }
+    else
+    {
 #pragma unroll
-    for(int i=0;i<Base::Units;++i)
-        base.units[i]=reinterpret_cast<const typename Base::Unit*>(aux)[i*Threads+thread];
+        for(int i=0;i<Base::Units;++i)
+            base.units[i]=reinterpret_cast<const typename Base::Unit*>(aux)[i*Threads+thread];
+    }
     asm volatile("" ::: "memory");
     return base;
 }
@@ -455,6 +608,12 @@ __device__ __forceinline__ IQ2RV2BookBase<Threads,Entries> iq2r_v2_book_base_loa
 template<int Threads,int Entries>
 __device__ __forceinline__ void iq2r_v2_book_form(uint64_t* lds,const IQ2RV2BookBase<Threads,Entries>& base,int thread)
 {
+    if constexpr(Entries==64)
+    {
+        if(thread<64)
+            reinterpret_cast<uint4*>(lds)[thread]=base.units[0];
+        return;
+    }
     using Base=IQ2RV2BookBase<Threads,Entries>;
     using Unit=typename Base::Unit;
     constexpr int Words=sizeof(Unit)/4;
@@ -527,7 +686,8 @@ __device__ __forceinline__ float iq2r_row_gain(float2 gains,int row) { return (r
 template<int Classes,int Entries>
 __device__ __forceinline__ const uint32_t* iq2r_v2_bases_at(const uint8_t* aux,int block,int columns,int column,int lane_row)
 {
-    return reinterpret_cast<const uint32_t*>(aux+iq2r_codebook_words<Classes,Entries>()*8)
+    constexpr int book_bytes = Entries == 64 ? (Classes * 64 * 4) : (iq2r_codebook_words<Classes,Entries>() * 8);
+    return reinterpret_cast<const uint32_t*>(aux + book_bytes)
         +(block*columns+column)*16+lane_row;
 }
 
@@ -543,7 +703,8 @@ template<int MAtoms,int Classes,int Entries>
 __device__ __forceinline__ void glm53_quad_decode_mfma(
     const IQ2RCompressedQuad& compressed,const uint64_t* codebook,uint32_t bases,
     const IQ2RActivationFragment* activation,const uint32_t* scale_a,
-    opus::vector_t<float,4> (&accumulators)[MAtoms][4],int active_m);
+    opus::vector_t<float,4> (&accumulators)[MAtoms][4],int active_m,
+    const uint64_t* v5_sign_lut=nullptr);
 
 template<int MAtoms,int Classes,int Entries>
 __device__ __forceinline__ void glm53_cross_k_decode_mfma(
@@ -551,7 +712,8 @@ __device__ __forceinline__ void glm53_cross_k_decode_mfma(
     const uint64_t* codebook,uint32_t bases,
     const IQ2RActivationFragment* activation,const uint32_t* scale_a,
     opus::vector_t<float,4> (&accumulators)[MAtoms][4],int active_m,
-    uint64_t (&pending)[4],bool first_k,bool next_k,IQ2RLevels& carried);
+    uint64_t (&pending)[4],bool first_k,bool next_k,IQ2RLevels& carried,
+    const uint64_t* v5_sign_lut=nullptr);
 
 // Shared expert fused into the MoE launches as route slot 8 of every token
 // (weight 1), in MXFP8: the bytes and E8M0 scales of each 16 x 128 tile are
@@ -860,7 +1022,7 @@ __global__ __launch_bounds__(512,1) void glm53_gate_m1_kernel(
             const auto compressed=pending;
             if(iteration<5)
             {
-                base+=kQuadBytes;
+                base+=(Entries==64 ? kV5QuadBytes : kQuadBytes);
                 pending=iq2r_scheduled_load_quad<Policy,Entries>(data,data_bytes,base,lane);
             }
             glm53_quad_decode_mfma<MAtoms,Classes,Entries>(compressed,shared.codebook,d_words[iteration/2],a,sa,accumulators,MAtoms);
@@ -1197,6 +1359,21 @@ __device__ __forceinline__ void glm53_decode_packed_atom(
     const uint32_t signs = Atom == 0 ? compressed.paired.y
                            : Atom == 1 ? compressed.paired.w
                                        : compressed.third.y;
+    if constexpr(Entries == 64)
+    {
+        const uint32_t metadata = iq2r_v5_triplet_metadata(compressed);
+        const IQ2RLevels levels = given_levels ? *given_levels : iq2r_levels<Classes,Entries>(metadata);
+        const uint32_t idx_hi = Atom == 0 ? (compressed.third.z & 0xFFFFu)
+                              : Atom == 1 ? (compressed.third.z >> 16)
+                                          : (compressed.third.w & 0xFFFFu);
+        const uint32_t* book0 = reinterpret_cast<const uint32_t*>(
+            reinterpret_cast<const uint8_t*>(codebook) + iq2r_copy_offset<Classes>(levels.low, Atom));
+        const uint32_t* book1 = reinterpret_cast<const uint32_t*>(
+            reinterpret_cast<const uint8_t*>(codebook) + iq2r_copy_offset<Classes>(levels.high, Atom));
+        weight_fragment = iq2r_v5_decode_atom(index_lows, signs, idx_hi, book0, book1, nullptr);
+        scale_b = given_scales ? (*given_scales >> (Atom * 8)) & 255u : iq2r_scale_b<Classes>(packed_bases, metadata, Atom);
+        return;
+    }
     const uint32_t metadata = compressed.third.z;
     const uint32_t index_highs = (metadata >> (Atom * 8)) & 0x0fu;
     const uint32_t index_ext = glm53_triplet_tenth(compressed.third, Atom);
@@ -1426,7 +1603,7 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
                 const int nb=n_tile*(Columns/16)+wave*3;
                 pending_bases=iq2r_triplet_bases<Classes,KT,Entries>(aux,nb,lane_row);
 #pragma unroll
-                for(int kt=0;kt<KT;++kt)pending[kt]=iq2r_load_compact_triplet(data,glm53_ws_source_base<KT,Entries>(nb,kt),lane);
+                for(int kt=0;kt<KT;++kt)pending[kt]=iq2r_load_compact_triplet<Entries>(data,glm53_ws_source_base<KT,Entries>(nb,kt),lane);
                 if constexpr(Entries==1024)
 #pragma unroll
                     for(int kt=0;kt<KT;kt+=2)
@@ -1453,7 +1630,7 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
                     const int nb=n_block+Waves*3;
                     pending_bases=iq2r_triplet_bases<Classes,KT,Entries>(aux,nb,lane_row);
 #pragma unroll
-                    for(int kt=0;kt<KT;++kt)pending[kt]=iq2r_load_compact_triplet(data,glm53_ws_source_base<KT,Entries>(nb,kt),lane);
+                    for(int kt=0;kt<KT;++kt)pending[kt]=iq2r_load_compact_triplet<Entries>(data,glm53_ws_source_base<KT,Entries>(nb,kt),lane);
                     if constexpr(Entries==1024)
 #pragma unroll
                         for(int kt=0;kt<KT;kt+=2)
@@ -1576,7 +1753,7 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_prefill_tp4_ker
                 // two workgroups per CU (1,024 entries: the LDS limit) the
                 // loop unrolls instead.
                 constexpr int KUnroll=Occupancy==2?KT:1;
-                IQ2RCompressedTriplet current=iq2r_load_compact_triplet(data,glm53_ws_source_base<KT,Entries>(n_block,0),lane);
+                IQ2RCompressedTriplet current=iq2r_load_compact_triplet<Entries>(data,glm53_ws_source_base<KT,Entries>(n_block,0),lane);
                 if constexpr(Entries==1024)current.third.w=*(data+glm53_ext_offset<KT>(n_block,0,lane));
 #pragma unroll KUnroll
                 for(int kt=0;kt<KT;++kt)
@@ -1584,7 +1761,7 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_prefill_tp4_ker
                     IQ2RCompressedTriplet next=current;
                     if(kt+1<KT)
                     {
-                        next=iq2r_load_compact_triplet(data,glm53_ws_source_base<KT,Entries>(n_block,kt+1),lane);
+                        next=iq2r_load_compact_triplet<Entries>(data,glm53_ws_source_base<KT,Entries>(n_block,kt+1),lane);
                         // A slab's two K tiles share one tenth-bit byte.
                         if constexpr(Entries==1024)
                             next.third.w=(kt&1)?*(data+glm53_ext_offset<KT>(n_block,kt+1,lane)):current.third.w;
@@ -1595,8 +1772,9 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_prefill_tp4_ker
                     // zeroed and then assigned: initialized directly, ROCm 7.2 adds
                     // eight instructions to this loop and the kernel runs ~15% slower.
                     IQ2RLevels lv{};uint32_t sc=0;
-                    lv=iq2r_levels<Classes,Entries>(current.third.z);
-                    sc=iq2r_scale_bytes<Classes>(iq2r_kt_bases<Classes>(bases,kt),current.third.z);
+                    const uint32_t meta=iq2r_triplet_meta<Entries>(current);
+                    lv=iq2r_levels<Classes,Entries>(meta);
+                    sc=iq2r_scale_bytes<Classes>(iq2r_kt_bases<Classes>(bases,kt),meta);
                     glm53_decode_packed_atom<0,Classes,Entries>(current,shared.codebook,iq2r_kt_bases<Classes>(bases,kt),w[0],sb[0],&lv,&sc);
                     glm53_decode_packed_atom<1,Classes,Entries>(current,shared.codebook,iq2r_kt_bases<Classes>(bases,kt),w[1],sb[1],&lv,&sc);
                     glm53_decode_packed_atom<2,Classes,Entries>(current,shared.codebook,iq2r_kt_bases<Classes>(bases,kt),w[2],sb[2],&lv,&sc);
@@ -1754,7 +1932,7 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
                 const int nb=n_tile*(Columns/16)+wave*3;
                 pending_bases=iq2r_triplet_bases<Classes,2,Entries>(aux,nb,lane_row);
 #pragma unroll
-                for(int kt=0;kt<2;++kt)pending[kt]=iq2r_load_compact_triplet(data,Entries==1024?glm53_ws_source_base<2,Entries>(nb,kt):static_cast<int>(triplet_base(physical_tile(nb,kt,2))),lane);
+                for(int kt=0;kt<2;++kt)pending[kt]=iq2r_load_compact_triplet<Entries>(data,glm53_ws_source_base<2,Entries>(nb,kt),lane);
                 if constexpr(Entries==1024)pending[0].third.w=pending[1].third.w=*(data+glm53_ext_offset<2>(nb,0,lane));
             }
             asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
@@ -1774,7 +1952,7 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
             const int nb=n_block+Waves*3;
             pending_bases=iq2r_triplet_bases<Classes,2,Entries>(aux,nb,lane_row);
 #pragma unroll
-            for(int kt=0;kt<2;++kt)pending[kt]=iq2r_load_compact_triplet(data,Entries==1024?glm53_ws_source_base<2,Entries>(nb,kt):static_cast<int>(triplet_base(physical_tile(nb,kt,2))),lane);
+            for(int kt=0;kt<2;++kt)pending[kt]=iq2r_load_compact_triplet<Entries>(data,glm53_ws_source_base<2,Entries>(nb,kt),lane);
             if constexpr(Entries==1024)pending[0].third.w=pending[1].third.w=*(data+glm53_ext_offset<2>(nb,0,lane));
             asm volatile("" ::: "memory");
         }
@@ -1783,8 +1961,9 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
 #pragma unroll
                 for(int kt=0;kt<2;++kt)
                 {
-                    lv[kt]=iq2r_levels<Classes,Entries>(compressed[kt].third.z);
-                    sc[kt]=iq2r_scale_bytes<Classes>(iq2r_kt_bases<Classes>(bases,kt),compressed[kt].third.z);
+                    const uint32_t meta=iq2r_triplet_meta<Entries>(compressed[kt]);
+                    lv[kt]=iq2r_levels<Classes,Entries>(meta);
+                    sc[kt]=iq2r_scale_bytes<Classes>(iq2r_kt_bases<Classes>(bases,kt),meta);
                 }
             // Finish one N16 atom at a time. Retain the exact two K128
             // partial sums, while shortening the lifetime of decoded weights
@@ -2056,7 +2235,7 @@ __device__ __forceinline__ float glm53_route9_shared_value(const float* units,in
 // copies, so a wave loads only its expert's 4 KB book and forms the copies in
 // its LDS slot (iq2r_v2_form_copies): routes 4.. before issuing their weight
 // loads, routes 0-3 after.
-template<int KT,int Classes,int Triplets>
+template<int KT,int Classes,int Triplets,int Entries=512>
 __global__ __launch_bounds__(512,1) void glm53_down_route9_v2_kernel(
     const opus::fp8_t* __restrict__ activations,
     const uint8_t* __restrict__ scales,
@@ -2070,7 +2249,7 @@ __global__ __launch_bounds__(512,1) void glm53_down_route9_v2_kernel(
 {
 #if defined(__gfx950__)
     constexpr int Routes=8,Atoms=3,N=6144,K=KT*128,Columns=Triplets*Atoms*16;
-    constexpr int BookWords=iq2r_codebook_words<Classes,512>();
+    constexpr int BookWords=iq2r_codebook_words<Classes,Entries>();
     struct Storage {
         alignas(16) uint64_t codebook[Routes][BookWords];
         // Columns results per route, then a spare slot (padded to 16 bytes)
@@ -2105,20 +2284,27 @@ __global__ __launch_bounds__(512,1) void glm53_down_route9_v2_kernel(
     // the copy offset, so one v_perm gives the whole offset from codebook[0]
     // (see iq2r_copy_offset).
     constexpr int RouteLowBits=4-iq2r_log2_classes<Classes>();
-    static_assert(BookWords*8==1<<(16-RouteLowBits));
+    static_assert(Entries==64 || BookWords*8==1<<(16-RouteLowBits));
     const uint32_t route_bits=static_cast<uint32_t>(route&((1<<RouteLowBits)-1))*(0x01010101u<<(8-RouteLowBits));
     const uint32_t route_high=static_cast<uint32_t>(route>>RouteLowBits);
-    // Copy 0 of the route's book, loaded before any weight load.
     uint4 book_base[4];
     if(valid)
     {
+        if constexpr(Entries==64)
+            book_base[0]=reinterpret_cast<const uint4*>(aux)[lane];
+        else
+        {
 #pragma unroll
-        for(int i=0;i<4;++i)book_base[i]=reinterpret_cast<const uint4*>(aux)[i*64+lane];
+            for(int i=0;i<4;++i)book_base[i]=reinterpret_cast<const uint4*>(aux)[i*64+lane];
+        }
         asm volatile("" ::: "memory");
     }
     if(valid && route>=4)
     {
-        iq2r_v2_form_copies<Classes>(shared.codebook[route],book_base,lane);
+        if constexpr(Entries==64)
+            reinterpret_cast<uint4*>(shared.codebook[route])[lane]=book_base[0];
+        else
+            iq2r_v2_form_copies<Classes>(shared.codebook[route],book_base,lane);
         asm volatile("" ::: "memory");
     }
     if(valid)
@@ -2149,13 +2335,21 @@ __global__ __launch_bounds__(512,1) void glm53_down_route9_v2_kernel(
 #pragma unroll
                 for(int t=0;t<Triplets;++t)
                 {
-                    const uint32_t tr=blockIdx.x*Triplets+t;  // first+t*Atoms == 3*tr
-                    compressed[t][ktile]=iq2r_scheduled_load_compact_uniform(
-                        data,data_bytes,static_cast<int>(((tr>>1)*KT+ktile)*kGroupBytes+(tr&1)*kTripletBytes),lane);
+                    const uint32_t tr=blockIdx.x*Triplets+t;
+                    const int src=Entries==64
+                        ? static_cast<int>((tr*KT+ktile)*kV5TripletBytes)
+                        : static_cast<int>(((tr>>1)*KT+ktile)*kGroupBytes+(tr&1)*kTripletBytes);
+                    compressed[t][ktile]=iq2r_scheduled_load_compact_uniform<Entries>(data,data_bytes,src,lane);
                 }
 #pragma unroll
-            for(int t=0;t<Triplets;++t)bases[t]=iq2r_triplet_bases<Classes,KT,512>(aux,first+t*Atoms,lane_row);
-            if(route<4)iq2r_v2_form_copies<Classes>(shared.codebook[route],book_base,lane);
+            for(int t=0;t<Triplets;++t)bases[t]=iq2r_triplet_bases<Classes,KT,Entries>(aux,first+t*Atoms,lane_row);
+            if(route<4)
+            {
+                if constexpr(Entries==64)
+                    reinterpret_cast<uint4*>(shared.codebook[route])[lane]=book_base[0];
+                else
+                    iq2r_v2_form_copies<Classes>(shared.codebook[route],book_base,lane);
+            }
             asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
             // after the vector wait: the scalar loads' wait lands here
             asm volatile("" : "+s"(gain));
@@ -2180,6 +2374,7 @@ __global__ __launch_bounds__(512,1) void glm53_down_route9_v2_kernel(
             uint64_t raw[2][Atoms][4];
             const auto gather=[&](int unit,uint64_t (&r)[Atoms][4])
             {
+                if constexpr(Entries==64) return;
                 const IQ2RCompressedTriplet& c=compressed[unit/KT][unit%KT];
                 const IQ2RLevels levels=iq2r_levels<Classes,512>(c.third.z,route_bits);
                 glm53_gather_atom<0,Classes>(c,shared.codebook[0],levels,route_high,r[0]);
@@ -2197,12 +2392,35 @@ __global__ __launch_bounds__(512,1) void glm53_down_route9_v2_kernel(
                     const int unit=t*KT+ktile;
                     if(unit+1<Triplets*KT)gather(unit+1,raw[(unit+1)&1]);
                     const IQ2RCompressedTriplet& c=compressed[t][ktile];
-                    opus::i32x8_t b[3]={glm53_sign_atom<0>(c,raw[unit&1][0]),glm53_sign_atom<1>(c,raw[unit&1][1]),
-                                        glm53_sign_atom<2>(c,raw[unit&1][2])};
+                    opus::i32x8_t b[3];
+                    uint32_t sb_packed;
+                    if constexpr(Entries==64)
+                    {
+                        const uint32_t meta=iq2r_v5_triplet_metadata(c);
+                        const IQ2RLevels lv=iq2r_levels<Classes,64>(meta);
+                        sb_packed=iq2r_scale_bytes<Classes>(iq2r_kt_bases<Classes>(bases[t],ktile),meta);
+                        const auto* cb=reinterpret_cast<const uint8_t*>(shared.codebook[route]);
+                        const uint64_t* sl=nullptr;
+                        b[0]=iq2r_v5_decode_atom(c.paired.x,c.paired.y,c.third.z&0xFFFFu,
+                            reinterpret_cast<const uint32_t*>(cb+iq2r_copy_offset<Classes>(lv.low,0)),
+                            reinterpret_cast<const uint32_t*>(cb+iq2r_copy_offset<Classes>(lv.high,0)),sl);
+                        b[1]=iq2r_v5_decode_atom(c.paired.z,c.paired.w,c.third.z>>16,
+                            reinterpret_cast<const uint32_t*>(cb+iq2r_copy_offset<Classes>(lv.low,1)),
+                            reinterpret_cast<const uint32_t*>(cb+iq2r_copy_offset<Classes>(lv.high,1)),sl);
+                        b[2]=iq2r_v5_decode_atom(c.third.x,c.third.y,c.third.w&0xFFFFu,
+                            reinterpret_cast<const uint32_t*>(cb+iq2r_copy_offset<Classes>(lv.low,2)),
+                            reinterpret_cast<const uint32_t*>(cb+iq2r_copy_offset<Classes>(lv.high,2)),sl);
+                    }
+                    else
+                    {
+                        b[0]=glm53_sign_atom<0>(c,raw[unit&1][0]);
+                        b[1]=glm53_sign_atom<1>(c,raw[unit&1][1]);
+                        b[2]=glm53_sign_atom<2>(c,raw[unit&1][2]);
+                        sb_packed=iq2r_scale_bytes<Classes>(iq2r_kt_bases<Classes>(bases[t],ktile),c.third.z);
+                    }
                     uint32_t s=sa[ktile];
                     asm volatile("" : "+v"(s));
-                    iq2r_triplet_mfma<0>(a[ktile].words,b,k_sums[ktile],s,
-                                         iq2r_scale_bytes<Classes>(iq2r_kt_bases<Classes>(bases[t],ktile),c.third.z));
+                    iq2r_triplet_mfma<0>(a[ktile].words,b,k_sums[ktile],s,sb_packed);
                 }
                 // Every lane group stores, not only lane group 0, so the MFMAs
                 // above are not sunk into a lane_group==0 branch (see
@@ -2507,8 +2725,36 @@ template<int MAtoms,int Classes,int Entries>
 __device__ __forceinline__ void glm53_quad_decode_mfma(
     const IQ2RCompressedQuad& compressed,const uint64_t* codebook,uint32_t bases,
     const IQ2RActivationFragment* activation,const uint32_t* scale_a,
-    opus::vector_t<float,4> (&accumulators)[MAtoms][4],int active_m)
+    opus::vector_t<float,4> (&accumulators)[MAtoms][4],int active_m,
+    const uint64_t* v5_sign_lut)
 {
+    if constexpr(Entries==64)
+    {
+        const uint32_t metadata=iq2r_v5_quad_metadata(compressed);
+        const IQ2RLevels levels=iq2r_levels<Classes,Entries>(metadata);
+        bases=iq2r_scale_bytes<Classes>(bases,metadata);
+        const uint64_t* sign_lut=v5_sign_lut;
+#pragma unroll
+        for(int atom=0;atom<4;++atom)
+        {
+            const uint32_t idx_lo=atom==0?compressed.first.x:atom==1?compressed.first.z:atom==2?compressed.second.x:compressed.second.z;
+            const uint32_t signs_lev=atom==0?compressed.first.y:atom==1?compressed.first.w:atom==2?compressed.second.y:compressed.second.w;
+            const uint32_t idx_hi=atom==0?(compressed.metadata&0xFFFFu):atom==1?(compressed.metadata>>16):atom==2?(compressed.ext&0xFFFFu):(compressed.ext>>16);
+            const uint32_t* book0=reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(codebook)+iq2r_copy_offset<Classes>(levels.low,atom));
+            const uint32_t* book1=reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(codebook)+iq2r_copy_offset<Classes>(levels.high,atom));
+            const opus::i32x8_t words=iq2r_v5_decode_atom(idx_lo,signs_lev,idx_hi,book0,book1,sign_lut);
+            const uint32_t sb=(bases>>(atom*8))&255u;
+#pragma unroll
+            for(int m=0;m<MAtoms;++m)
+            {
+                if(m>=active_m)continue;
+                auto mma=opus::mfma<opus::fp8_t,opus::fp8_t,opus::fp32_t,16,16,128>{};
+                accumulators[m][atom]=mma(activation[m].words,words,accumulators[m][atom],
+                                          scale_a[m],sb,opus::number<0>{},opus::number<0>{});
+            }
+        }
+        return;
+    }
     const IQ2RLevels levels=iq2r_levels<Classes,Entries>(compressed.metadata);
     bases=iq2r_scale_bytes<Classes>(bases,compressed.metadata);
 #pragma unroll
@@ -2666,7 +2912,7 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_tp8_ordered_kernel(
                 const int nb=n_tile*(Columns/16)+wave*3;
                 pending_bases=iq2r_triplet_bases<Classes,2,Entries>(aux,nb,lane_row);
 #pragma unroll
-                for(int kt=0;kt<2;++kt)pending[kt]=iq2r_load_compact_triplet(data,glm53_ws_source_base<2,Entries>(nb,kt),lane);
+                for(int kt=0;kt<2;++kt)pending[kt]=iq2r_load_compact_triplet<Entries>(data,glm53_ws_source_base<2,Entries>(nb,kt),lane);
                 if constexpr(Entries==1024)pending[0].third.w=pending[1].third.w=*(data+glm53_ext_offset<2>(nb,0,lane));
             }
             asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
@@ -2692,7 +2938,7 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_tp8_ordered_kernel(
             const int nb=n_block+Waves*3;
             pending_bases=iq2r_triplet_bases<Classes,2,Entries>(aux,nb,lane_row);
 #pragma unroll
-            for(int kt=0;kt<2;++kt)pending[kt]=iq2r_load_compact_triplet(data,glm53_ws_source_base<2,Entries>(nb,kt),lane);
+            for(int kt=0;kt<2;++kt)pending[kt]=iq2r_load_compact_triplet<Entries>(data,glm53_ws_source_base<2,Entries>(nb,kt),lane);
             if constexpr(Entries==1024)pending[0].third.w=pending[1].third.w=*(data+glm53_ext_offset<2>(nb,0,lane));
             asm volatile("" ::: "memory");
         }
@@ -2701,8 +2947,9 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_tp8_ordered_kernel(
 #pragma unroll
                 for(int kt=0;kt<2;++kt)
                 {
-                    lv[kt]=iq2r_levels<Classes,Entries>(compressed[kt].third.z);
-                    sc[kt]=iq2r_scale_bytes<Classes>(iq2r_kt_bases<Classes>(bases,kt),compressed[kt].third.z);
+                    const uint32_t meta=iq2r_triplet_meta<Entries>(compressed[kt]);
+                    lv[kt]=iq2r_levels<Classes,Entries>(meta);
+                    sc[kt]=iq2r_scale_bytes<Classes>(iq2r_kt_bases<Classes>(bases,kt),meta);
                 }
             if constexpr(MAtoms==1)
             {
@@ -2931,8 +3178,66 @@ __device__ __forceinline__ void glm53_cross_k_decode_mfma(
     const uint64_t* codebook,uint32_t bases,
     const IQ2RActivationFragment* activation,const uint32_t* scale_a,
     opus::vector_t<float,4> (&accumulators)[MAtoms][4],int active_m,
-    uint64_t (&pending)[4],bool first_k,bool next_k,IQ2RLevels& carried)
+    uint64_t (&pending)[4],bool first_k,bool next_k,IQ2RLevels& carried,
+    const uint64_t* v5_sign_lut)
 {
+    if constexpr(Entries==64)
+    {
+        auto issue_v5=[&](const IQ2RCompressedQuad& q,int a,uint64_t (&dst)[4],const IQ2RLevels& lv)
+        {
+            const uint32_t idx_lo=a==0?q.first.x:a==1?q.first.z:a==2?q.second.x:q.second.z;
+            const uint32_t idx_hi=a==0?(q.metadata&0xFFFFu):a==1?(q.metadata>>16):a==2?(q.ext&0xFFFFu):(q.ext>>16);
+            const uint32_t* b0=reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(codebook)+iq2r_copy_offset<Classes>(lv.low,a));
+            const uint32_t* b1=reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(codebook)+iq2r_copy_offset<Classes>(lv.high,a));
+            uint32_t w0=b0[idx_lo&63u];
+            uint32_t w1=b0[(idx_lo>>6)&63u];
+            uint32_t w2=b0[(idx_lo>>12)&63u];
+            uint32_t w3=b0[(idx_lo>>18)&63u];
+            uint32_t w4=b1[(idx_lo>>24)&63u];
+            uint32_t w5=b1[(idx_lo>>30)|((idx_hi&15u)<<2)];
+            uint32_t w6=b1[(idx_hi>>4)&63u];
+            uint32_t w7=b1[(idx_hi>>10)&63u];
+            dst[0]=(static_cast<uint64_t>(w1)<<32)|w0;
+            dst[1]=(static_cast<uint64_t>(w3)<<32)|w2;
+            dst[2]=(static_cast<uint64_t>(w5)<<32)|w4;
+            dst[3]=(static_cast<uint64_t>(w7)<<32)|w6;
+        };
+        const uint32_t meta=iq2r_v5_quad_metadata(compressed);
+        const IQ2RLevels levels=first_k ? iq2r_levels<Classes,64>(meta) : carried;
+        const IQ2RLevels next_levels=next_k ? iq2r_levels<Classes,64>(iq2r_v5_quad_metadata(next)) : levels;
+        bases=iq2r_scale_bytes<Classes>(bases,meta);
+        if(first_k) issue_v5(compressed, 0, pending, levels);
+#pragma unroll
+        for(int atom=0;atom<4;++atom)
+        {
+            uint64_t mag[4];
+#pragma unroll
+            for(int i=0;i<4;++i) mag[i]=pending[i];
+            if(atom<3) issue_v5(compressed, atom+1, pending, levels);
+            else if(next_k) issue_v5(next, 0, pending, next_levels);
+            const uint32_t signs_lev=atom==0?compressed.first.y:atom==1?compressed.first.w:atom==2?compressed.second.y:compressed.second.w;
+            const uint32_t full_signs=iq2r_v5_reconstruct_signs(signs_lev);
+            const uint64_t sign_pair=glm53_sign_pair(full_signs);
+            union { opus::i32x8_t words; uint64_t codewords[4]; } decoded;
+            decoded.codewords[0]=glm53_sign_word<0>(mag[0],sign_pair);
+            decoded.codewords[1]=glm53_sign_word<1>(mag[1],sign_pair);
+            decoded.codewords[2]=glm53_sign_word<2>(mag[2],sign_pair);
+            decoded.codewords[3]=glm53_sign_word<3>(mag[3],sign_pair);
+#pragma unroll
+            for(int m=0;m<MAtoms;++m)
+            {
+                if(m>=active_m)continue;
+                auto mma=opus::mfma<opus::fp8_t,opus::fp8_t,opus::fp32_t,16,16,128>{};
+                auto& acc=accumulators[m][atom];
+                if(atom==0) acc=mma(activation[m].words,decoded.words,acc,scale_a[m],bases,opus::number<0>{},opus::number<0>{});
+                else if(atom==1) acc=mma(activation[m].words,decoded.words,acc,scale_a[m],bases,opus::number<0>{},opus::number<1>{});
+                else if(atom==2) acc=mma(activation[m].words,decoded.words,acc,scale_a[m],bases,opus::number<0>{},opus::number<2>{});
+                else acc=mma(activation[m].words,decoded.words,acc,scale_a[m],bases,opus::number<0>{},opus::number<3>{});
+            }
+        }
+        carried=next_levels;
+        return;
+    }
     const IQ2RLevels levels=carried;
     const IQ2RLevels next_levels=iq2r_levels<Classes,Entries>(next.metadata);
     bases=iq2r_scale_bytes<Classes>(bases,compressed.metadata);
@@ -3081,11 +3386,11 @@ __global__ __launch_bounds__(512,4) void glm53_gate_decode_nobarrier_v2_kernel(
             const uint32_t bases=iq2r_scheduled_buffer_load1(d_rsrc,d_off,(kt/2)*64,0);
             const IQ2RCompressedQuad compressed=pending;
             if(iteration<5) {
-                base+=kQuadBytes;
+                base+=(Entries==64 ? kV5QuadBytes : kQuadBytes);
                 pending=iq2r_scheduled_load_quad<2,Entries>(data,data_bytes,base,lane);
                 if constexpr(Entries==1024)pending.ext=iq2r_quad_ext(ext_words,iteration+1);
             }
-            glm53_cross_k_decode_mfma<MAtoms,Classes,Entries>(compressed,pending,shared.codebook,bases,a,sa,accumulators,active_m,pending_book,iteration==0,iteration<5,levels);
+            glm53_cross_k_decode_mfma<MAtoms,Classes,Entries>(compressed,pending,shared.codebook,bases,a,sa,accumulators,active_m,pending_book,iteration==0,iteration<5,levels,nullptr);
         }
         // Weights stay in registers, so no barrier is needed before the
         // partial stores; the store and reader barriers protect the partials.
@@ -3172,12 +3477,12 @@ constexpr int C = 4;
 // atoms: 4 for the gate/up quads, 3 for the down triplets.
 int64_t glm53_auxiliary_bytes(int64_t n, int64_t k, int atoms, int entries)
 {
-    return C * entries * 8 + n / (16 * atoms) * (k / 256) * 64 + 8;
+    return (entries == 64 ? C * 64 * 4 : C * entries * 8) + n / (16 * atoms) * (k / 256) * 64 + 8;
 }
 
 int64_t glm53_gate_bytes(int64_t n, int entries)
 {
-    return n / 64 * 48 * (entries == 1024 ? iq2r_quad_bytes<1024>() : iq2r_quad_bytes<512>());
+    return n / 64 * 48 * (entries == 64 ? iq2r_quad_bytes<64>() : entries == 1024 ? iq2r_quad_bytes<1024>() : iq2r_quad_bytes<512>());
 }
 
 void glm53_check_stack(const aiter_tensor_t& data, const aiter_tensor_t& auxiliary, int64_t data_bytes,
@@ -3197,7 +3502,7 @@ struct Glm53GateShape { bool tp4; int entries; };
 
 Glm53GateShape glm53_gate_shape(const aiter_tensor_t& data, const aiter_tensor_t& auxiliary)
 {
-    for(const int entries : {512, 1024})
+    for(const int entries : {512, 1024, 64})
         for(const int64_t n : {1024, 512})
             if(data.dim() == 2 && data.size(1) == glm53_gate_bytes(n, entries) && auxiliary.dim() == 2 &&
                auxiliary.size(1) == glm53_auxiliary_bytes(n, kGlm53Hidden, 4, entries))
@@ -3315,7 +3620,9 @@ Glm53DownShape glm53_down_shape(const aiter_tensor_t& activations,
     const int intermediate = static_cast<int>(activations.size(1));
     AITER_CHECK(intermediate == 256 || intermediate == 512, "GLM-5.3 IQ2R down K must be 256 or 512");
     const int entries =
-        auxiliary.dim() == 2 && auxiliary.size(1) == glm53_auxiliary_bytes(kGlm53Hidden, intermediate, 3, 1024) ? 1024 : 512;
+        auxiliary.dim() == 2 && auxiliary.size(1) == glm53_auxiliary_bytes(kGlm53Hidden, intermediate, 3, 64) ? 64
+        : auxiliary.dim() == 2 && auxiliary.size(1) == glm53_auxiliary_bytes(kGlm53Hidden, intermediate, 3, 1024) ? 1024
+        : 512;
     glm53_check_stack(data, auxiliary, expected_data_bytes(kGlm53Hidden, intermediate, entries),
                       glm53_auxiliary_bytes(kGlm53Hidden, intermediate, 3, entries));
     AITER_CHECK(activations.dtype() == AITER_DTYPE_fp8 && activations.dim() == 2 &&
@@ -3350,8 +3657,9 @@ void iq2r_glm53_gate_m1_out(const aiter_tensor_t& activations,
     const Glm53SharedArgs sh =
         glm53_shared_args(shared_gate, shared_gate_scales, none, none, none, shared_act, tp4 ? 512 : 256, 1);
     HipDeviceGuard device_guard(data.device_id);
-    const auto kernel = entries == 1024 ? (tp4 ? glm53_gate_m1_kernel<16, C, 1024> : glm53_gate_m1_kernel<8, C, 1024>)
-                                        : (tp4 ? glm53_gate_m1_kernel<16, C, 512> : glm53_gate_m1_kernel<8, C, 512>);
+    const auto kernel = entries == 64 ? (tp4 ? glm53_gate_m1_kernel<16, C, 64> : glm53_gate_m1_kernel<8, C, 64>)
+                        : entries == 1024 ? (tp4 ? glm53_gate_m1_kernel<16, C, 1024> : glm53_gate_m1_kernel<8, C, 1024>)
+                                          : (tp4 ? glm53_gate_m1_kernel<16, C, 512> : glm53_gate_m1_kernel<8, C, 512>);
     hipLaunchKernelGGL(kernel,
                        dim3(2 * static_cast<int>(get_num_cu_func())),
                        dim3(64, 8),
@@ -3408,7 +3716,12 @@ void iq2r_glm53_gate_out(const aiter_tensor_t& activations,
     AITER_CHECK(!prefill || sh.gate == nullptr, "GLM-5.3 IQ2R shared expert runs with the decode gate only");
     HipDeviceGuard device_guard(data.device_id);
     const auto launch =
-        entries == 1024
+        entries == 64
+            ? (prefill ? (tp4 ? glm53_gate_prefill_kernel<4, 8, 4, 2, 16, C, 64>
+                              : glm53_gate_prefill_kernel<4, 8, 4, 2, 8, C, 64>)
+                       : (tp4 ? glm53_gate_decode_nobarrier_v2_kernel<16, C, 64>
+                              : glm53_gate_decode_nobarrier_v2_kernel<8, C, 64>))
+        : entries == 1024
             ? (prefill ? (tp4 ? glm53_gate_prefill_kernel<4, 8, 4, 2, 16, C, 1024>
                               : glm53_gate_prefill_kernel<4, 8, 4, 2, 8, C, 1024>)
                        : (tp4 ? glm53_gate_decode_nobarrier_v2_kernel<16, C, 1024>
@@ -3521,7 +3834,11 @@ void iq2r_glm53_down_out(const aiter_tensor_t& activations,
     else                                                                                                \
         hipLaunchKernelGGL((glm53_down_tp8_ordered_kernel<4, 2, 2, 8, 4, C, E>),                        \
                            grid, dim3(64, 4), 0, getCurrentHIPStream(), GLM53_DOWN_ARGS);
-    if(entries == 1024)
+    if(entries == 64)
+    {
+        GLM53_DOWN_LAUNCH(64)
+    }
+    else if(entries == 1024)
     {
         GLM53_DOWN_LAUNCH(1024)
     }
@@ -3566,7 +3883,10 @@ void iq2r_glm53_down_route9_out(const aiter_tensor_t& activations,
     // Two triplets per CTA at M4: half the CTAs, and half the per-route codebook formation.
     const int triplets = tokens >= 4 ? 2 : 1;
     const auto kernel =
-        entries == 1024
+        entries == 64
+            ? (K == 512 ? (triplets == 2 ? glm53_down_route9_v2_kernel<4, C, 2, 64> : glm53_down_route9_v2_kernel<4, C, 1, 64>)
+                        : (triplets == 2 ? glm53_down_route9_v2_kernel<2, C, 2, 64> : glm53_down_route9_v2_kernel<2, C, 1, 64>))
+        : entries == 1024
             ? (K == 512 ? (triplets == 2 ? glm53_down_route9_wide_kernel<4, C, 2> : glm53_down_route9_wide_kernel<4, C, 1>)
                         : (triplets == 2 ? glm53_down_route9_wide_kernel<2, C, 2> : glm53_down_route9_wide_kernel<2, C, 1>))
             : (K == 512 ? (triplets == 2 ? glm53_down_route9_v2_kernel<4, C, 2> : glm53_down_route9_v2_kernel<4, C, 1>)
@@ -3648,7 +3968,11 @@ void iq2r_glm53_down_reduce_out(const aiter_tensor_t& activations,
         else                                                                                            \
             GLM53_PREFILL_DOWN((glm53_down_prefill_tp8_kernel<4, 2, 2, 8, 4, 2, C, E>), 8,              \
                                static_cast<__hip_bfloat16*>(route_output.data_ptr()), routes, static_cast<int>(data.size(0)));
-        if(entries == 1024)
+        if(entries == 64)
+        {
+            GLM53_PREFILL_DOWNS(64)
+        }
+        else if(entries == 1024)
         {
             GLM53_PREFILL_DOWNS(1024)
         }

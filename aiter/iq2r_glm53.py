@@ -311,8 +311,10 @@ def _pack_v2_d(d: Tensor, atoms: int) -> Tensor:
 def iq2r_glm53_v2_aux_bytes(
     n: int, k: int, classes: int, *, gate: bool, codebook_entries: int = 512
 ) -> int:
-    """Bytes per expert of a packed IQ2R-v2 auxiliary tensor (gate/up or down)."""
+    """Bytes per expert of a packed IQ2R-v2/v3/v5 auxiliary tensor (gate/up or down)."""
     atoms = 4 if gate else 3
+    if codebook_entries == 64:
+        return classes * 64 * 4 + (n // (16 * atoms)) * (k // 256) * 64 + 8
     entries = _entries(codebook_entries)
     return classes * entries * 8 + (n // (16 * atoms)) * (k // 256) * 64 + 8
 
@@ -320,8 +322,8 @@ def iq2r_glm53_v2_aux_bytes(
 def iq2r_glm53_v2_codebook_entries(
     auxiliary_bytes: int, n: int, k: int, classes: int, *, gate: bool
 ) -> int:
-    """Codebook size (512 or 1,024) of a packed auxiliary of ``auxiliary_bytes`` bytes."""
-    for entries in _SLABS:
+    """Codebook size (64, 512 or 1,024) of a packed auxiliary of ``auxiliary_bytes`` bytes."""
+    for entries in (512, 1024, 64):
         if auxiliary_bytes == iq2r_glm53_v2_aux_bytes(
             n, k, classes, gate=gate, codebook_entries=entries
         ):
