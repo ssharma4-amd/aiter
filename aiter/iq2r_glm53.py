@@ -637,6 +637,63 @@ def _mxfp8_tiles(values: Tensor, scales: Tensor):
     )
 
 
+def iq2r_glm53_pack_shared_block_fp8(
+    gate_fp8: Tensor,
+    gate_scale: Tensor,
+    up_fp8: Tensor,
+    up_scale: Tensor,
+    down_fp8: Tensor,
+    down_scale: Tensor,
+) -> IQ2RGlm53Shared:
+    """Pack one rank's shared expert directly from 128x128 block-FP8 weights
+    without dequantize/re-quantize.
+
+    Inputs: ``gate_fp8``/``up_fp8`` [I, 6144] (fp8/uint8), ``gate_scale``/``up_scale``
+    [I/128, 48] (f32), ``down_fp8`` [6144, I], ``down_scale`` [48, I/128].
+    """
+    intermediate = gate_fp8.shape[0]
+    if (
+        intermediate not in INTERMEDIATE_SIZES
+        or gate_fp8.shape != (intermediate, HIDDEN)
+        or up_fp8.shape != gate_fp8.shape
+        or down_fp8.shape != (HIDDEN, intermediate)
+    ):
+        raise ValueError(
+            "GLM-5.3 shared expert must be gate/up [I, 6144], down [6144, I]"
+        )
+    g_u8 = gate_fp8.view(torch.uint8)
+    u_u8 = up_fp8.view(torch.uint8)
+    d_u8 = down_fp8.view(torch.uint8)
+
+    columns = torch.arange(2 * intermediate, device=g_u8.device)
+    tile, atom, row = columns // 64, columns // 16 % 4, columns % 16
+    source = 32 * tile + 8 * atom + row // 2
+    gate_up_u8 = torch.where((row % 2 == 0)[:, None], g_u8[source], u_u8[source])
+
+    def _pack_bytes(values_u8: Tensor) -> Tensor:
+        n, k = values_u8.shape
+        v = values_u8.view(n // 16, 16, k // 128, 2, 4, 16).permute(0, 2, 4, 1, 3, 5)
+        return v.reshape(n // 16, k // 128, 64, 32).contiguous()
+
+    nt = intermediate // 32
+    gate_values = _pack_bytes(gate_up_u8).view(nt, 4, 48, 64, 32).transpose(1, 2).contiguous()
+    # Each 16-row gate/up atom covers 8 gate rows and 8 up rows -> 16 atoms per 128-row block.
+    g_s = gate_scale.float().repeat_interleave(16, dim=0)  # [2I/16, 48]
+    u_s = up_scale.float().repeat_interleave(16, dim=0)    # [2I/16, 48]
+    gate_scales = torch.stack((g_s, u_s), dim=-1).contiguous()  # [2I/16, 48, 2]
+
+    down_values = _pack_bytes(d_u8)  # [384, I/128, 64, 32]
+    # Each 16-row down block -> 8 blocks per 128-row block.
+    down_scales = down_scale.float().repeat_interleave(8, dim=0).contiguous()  # [384, I/128]
+
+    return IQ2RGlm53Shared(
+        gate=gate_values.reshape(-1),
+        gate_scales=gate_scales.reshape(-1),
+        down=down_values.reshape(-1),
+        down_scales=down_scales.reshape(-1),
+    )
+
+
 def iq2r_glm53_pack_shared(gate: Tensor, up: Tensor, down: Tensor) -> IQ2RGlm53Shared:
     """Pack one rank's shared expert: ``gate``/``up`` [I, 6144] and ``down``
     [6144, I] (any float dtype; I = 256 or 512)."""
@@ -1072,6 +1129,7 @@ __all__ = [
     "iq2r_glm53_moe_out",
     "iq2r_glm53_dequantize_shared",
     "iq2r_glm53_pack_shared",
+    "iq2r_glm53_pack_shared_block_fp8",
     "iq2r_glm53_pack_v2",
     "iq2r_glm53_slice_gate",
     "iq2r_glm53_unpack_v2",

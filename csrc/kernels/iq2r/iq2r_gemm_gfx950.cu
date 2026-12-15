@@ -725,16 +725,14 @@ __device__ __forceinline__ void glm53_cross_k_decode_mfma(
 struct Glm53SharedArgs
 {
     const uint8_t* gate;         // [I/32][48][4 atoms][64][32]
-    const uint8_t* gate_scales;  // [I/32][48][64][4 atoms]
+    const uint8_t* gate_scales;  // MXFP8: [I/32][48][64][4 atoms] u8 (else nullptr)
+    const float* gate_block_scales; // block-FP8: [2I/16][48][2] f32 (even=gate, odd=up)
     const uint8_t* down;         // [384][K/128][64][32]
-    const uint8_t* down_scales;  // [384][K/128][64]
+    const uint8_t* down_scales;  // MXFP8: [384][K/128][64] u8 (else nullptr)
+    const float* down_block_scales; // block-FP8: [384][K/128] f32
     const int32_t* scatter;      // route slot -> sorted route row
     __hip_bfloat16* act;         // [tokens][I]
     int tokens;
-    // Decode gate and down launches: blocks from routed_blocks on run only
-    // shared items, the ones below only routed items (0: every block runs
-    // both, shared items first). The launchers add the shared workgroups only
-    // when all of the launch's workgroups are resident at once.
     int routed_blocks;
 };
 
@@ -755,8 +753,9 @@ __device__ __forceinline__ int2 glm53_shared_span(const Glm53SharedArgs& sh)
 
 // Tokens per shared item, 16 * MA: larger batches put more tokens on each
 // weight read (the gate and down weights are re-read once per item row).
-__device__ __forceinline__ int glm53_shared_ma(int tokens)
+__device__ __forceinline__ int glm53_shared_ma(int tokens, bool block_fp8=false)
 {
+    if(block_fp8) return 1;
     return tokens<=32 ? 1 : tokens<=128 ? 2 : 4;
 }
 
@@ -765,7 +764,7 @@ __device__ __forceinline__ int glm53_shared_ma(int tokens)
 template<int NT>
 __device__ __forceinline__ int glm53_shared_gate_items(const Glm53SharedArgs& sh)
 {
-    const int rows=16*glm53_shared_ma(sh.tokens);
+    const int rows=16*glm53_shared_ma(sh.tokens, sh.gate_block_scales!=nullptr);
     return sh.gate!=nullptr ? (sh.tokens+rows-1)/rows*NT*4 : 0;
 }
 
@@ -790,7 +789,8 @@ __device__ void glm53_shared_gate_item_ma(const Glm53SharedArgs& sh,const opus::
         input_scales[m]=scales+static_cast<int64_t>(token)*192+lane_group;
     }
     const uint8_t* weights=sh.gate+(static_cast<int64_t>(n_tile*48+kt0)*4+atom)*2048+lane*32;
-    const uint8_t* weight_scales=sh.gate_scales+static_cast<int64_t>(n_tile*48+kt0)*256+lane*4+atom;
+    const uint8_t* weight_scales=sh.gate_scales ? sh.gate_scales+static_cast<int64_t>(n_tile*48+kt0)*256+lane*4+atom : nullptr;
+    const float* block_scales=sh.gate_block_scales ? sh.gate_block_scales+(static_cast<int64_t>(n_atom)*48+kt0)*2+(lane_row&1) : nullptr;
     auto mma=opus::mfma<opus::fp8_t,opus::fp8_t,opus::fp32_t,16,16,128>{};
     opus::vector_t<float,4> acc[MA]={};
 #pragma unroll
@@ -798,13 +798,15 @@ __device__ void glm53_shared_gate_item_ma(const Glm53SharedArgs& sh,const opus::
     {
         IQ2RActivationFragment a[MA][Step],b[Step];
         uint32_t sa[MA][Step],sb[Step];
+        float bs[Step];
 #pragma unroll
         for(int j=0;j<Step;++j)
         {
             const int i=first+j,k=(kt0+i)*128;
             *reinterpret_cast<uint4*>(b[j].bytes)=*reinterpret_cast<const uint4*>(weights+i*8192);
             *reinterpret_cast<uint4*>(b[j].bytes+16)=*reinterpret_cast<const uint4*>(weights+i*8192+16);
-            sb[j]=weight_scales[i*256];
+            sb[j]=weight_scales ? weight_scales[i*256] : 127u;
+            bs[j]=block_scales ? block_scales[i*2] : 1.0f;
 #pragma unroll
             for(int m=0;m<MA;++m)
             {
@@ -817,7 +819,18 @@ __device__ void glm53_shared_gate_item_ma(const Glm53SharedArgs& sh,const opus::
         for(int j=0;j<Step;++j)
 #pragma unroll
             for(int m=0;m<MA;++m)
-                acc[m]=mma(a[m][j].words,b[j].words,acc[m],sa[m][j],sb[j],opus::number<0>{},opus::number<0>{});
+            {
+                if(block_scales)
+                {
+                    opus::vector_t<float,4> z = {0.0f, 0.0f, 0.0f, 0.0f};
+                    asm volatile("" : "+v"(z));
+                    const opus::vector_t<float,4> p=mma(a[m][j].words,b[j].words,z,sa[m][j],sb[j],opus::number<0>{},opus::number<0>{});
+#pragma unroll
+                    for(int c=0;c<4;++c) acc[m][c]+=p[c]*bs[j];
+                }
+                else
+                    acc[m]=mma(a[m][j].words,b[j].words,acc[m],sa[m][j],sb[j],opus::number<0>{},opus::number<0>{});
+            }
     }
 #pragma unroll
     for(int m=0;m<MA;++m)
@@ -851,9 +864,9 @@ template<int NT,int Step>
 __device__ __forceinline__ void glm53_shared_gate_item(const Glm53SharedArgs& sh,const opus::fp8_t* activations,
                                                        const uint8_t* scales,int item,float* lds)
 {
-    const int ma=glm53_shared_ma(sh.tokens);
+    const int ma=glm53_shared_ma(sh.tokens, sh.gate_block_scales!=nullptr);
     if(ma==1) glm53_shared_gate_item_ma<NT,Step,1>(sh,activations,scales,item,lds);
-    else if(ma==2) glm53_shared_gate_item_ma<NT,Step,2>(sh,activations,scales,item,lds);
+    else if(ma==2) glm53_shared_gate_item_ma<NT,1,2>(sh,activations,scales,item,lds);
     else glm53_shared_gate_item_ma<NT,1,4>(sh,activations,scales,item,lds);
 }
 
@@ -1445,7 +1458,7 @@ __device__ __forceinline__ void glm53_down_tp4_triplet(
 // token order).
 __device__ __forceinline__ int glm53_shared_down_items(const Glm53SharedArgs& sh)
 {
-    const int rows=16*glm53_shared_ma(sh.tokens);
+    const int rows=16*glm53_shared_ma(sh.tokens, sh.down_block_scales!=nullptr);
     return sh.down!=nullptr ? (sh.tokens+rows-1)/rows*48 : 0;
 }
 
@@ -1466,14 +1479,15 @@ __device__ void glm53_shared_down_item_ma(const Glm53SharedArgs& sh,__hip_bfloat
 #pragma unroll
     for(int kt=0;kt<KT;++kt)
     {
-        IQ2RActivationFragment w[2];uint32_t sw[2];
+        IQ2RActivationFragment w[2];uint32_t sw[2];float bs[2];
 #pragma unroll
         for(int i=0;i<2;++i)
         {
             const int64_t tile=static_cast<int64_t>(column_tile*8+wave*2+i)*KT+kt;
             *reinterpret_cast<uint4*>(w[i].bytes)=*reinterpret_cast<const uint4*>(sh.down+(tile*64+lane)*32);
             *reinterpret_cast<uint4*>(w[i].bytes+16)=*reinterpret_cast<const uint4*>(sh.down+(tile*64+lane)*32+16);
-            sw[i]=sh.down_scales[tile*64+lane];
+            sw[i]=sh.down_scales ? sh.down_scales[tile*64+lane] : 127u;
+            bs[i]=sh.down_block_scales ? sh.down_block_scales[tile] : 1.0f;
         }
 #pragma unroll
         for(int m=0;m<MA;++m)
@@ -1482,7 +1496,18 @@ __device__ void glm53_shared_down_item_ma(const Glm53SharedArgs& sh,__hip_bfloat
             const uint32_t sa=glm53_shared_fragment(sh.act+static_cast<int64_t>(token[m])*K+kt*128,lane,a);
 #pragma unroll
             for(int i=0;i<2;++i)
-                acc[i][m]=mma(w[i].words,a.words,acc[i][m],sw[i],sa,opus::number<0>{},opus::number<0>{});
+            {
+                if(sh.down_block_scales)
+                {
+                    opus::vector_t<float,4> z = {0.0f, 0.0f, 0.0f, 0.0f};
+                    asm volatile("" : "+v"(z));
+                    const opus::vector_t<float,4> p=mma(w[i].words,a.words,z,sw[i],sa,opus::number<0>{},opus::number<0>{});
+#pragma unroll
+                    for(int c=0;c<4;++c) acc[i][m][c]+=p[c]*bs[i];
+                }
+                else
+                    acc[i][m]=mma(w[i].words,a.words,acc[i][m],sw[i],sa,opus::number<0>{},opus::number<0>{});
+            }
         }
     }
 #pragma unroll
@@ -1503,7 +1528,7 @@ __device__ void glm53_shared_down_item_ma(const Glm53SharedArgs& sh,__hip_bfloat
 template<int KT>
 __device__ __forceinline__ void glm53_shared_down_item(const Glm53SharedArgs& sh,__hip_bfloat16* output,int rows,int item)
 {
-    const int ma=glm53_shared_ma(sh.tokens);
+    const int ma=glm53_shared_ma(sh.tokens, sh.down_block_scales!=nullptr);
     if(ma==1) glm53_shared_down_item_ma<KT,1>(sh,output,rows,item);
     else if(ma==2) glm53_shared_down_item_ma<KT,2>(sh,output,rows,item);
     else glm53_shared_down_item_ma<KT,4>(sh,output,rows,item);
@@ -2154,9 +2179,11 @@ __device__ __forceinline__ void glm53_route9_shared_units(const Glm53SharedArgs&
         *reinterpret_cast<uint4*>(w.bytes)=*reinterpret_cast<const uint4*>(weights);
         *reinterpret_cast<uint4*>(w.bytes+16)=*reinterpret_cast<const uint4*>(weights+16);
         const uint32_t sa=glm53_shared_fragment(sh.act+static_cast<int64_t>(token)*K+kt*128,lane,a);
+        const uint32_t sb=sh.down_scales ? sh.down_scales[tile*64+lane] : 127u;
         const opus::vector_t<float,4> d=mma(a.words,w.words,opus::vector_t<float,4>{},sa,
-                                            sh.down_scales[tile*64+lane],opus::number<0>{},opus::number<0>{});
-        units[lane_group==0?u*16+lane_row:Units*16]=d[0];
+                                            sb,opus::number<0>{},opus::number<0>{});
+        const float val=sh.down_block_scales ? d[0]*sh.down_block_scales[tile] : d[0];
+        units[lane_group==0?u*16+lane_row:Units*16]=val;
     }
 }
 
@@ -2215,9 +2242,11 @@ __device__ __forceinline__ void glm53_route9_shared_staged(const Glm53SharedArgs
         *reinterpret_cast<uint4*>(w.bytes)=*reinterpret_cast<const uint4*>(stage.weights[wave][i]+lane*32);
         *reinterpret_cast<uint4*>(w.bytes+16)=*reinterpret_cast<const uint4*>(stage.weights[wave][i]+lane*32+16);
         const uint32_t sa=glm53_shared_fragment(stage.act[wave]+kt*128,lane,a);
+        const uint32_t sb=sh.down_scales ? sh.down_scales[tile*64+lane] : 127u;
         const opus::vector_t<float,4> d=mma(a.words,w.words,opus::vector_t<float,4>{},sa,
-                                            sh.down_scales[tile*64+lane],opus::number<0>{},opus::number<0>{});
-        units[lane_group==0?u*16+lane_row:Stage::Units*16]=d[0];
+                                            sb,opus::number<0>{},opus::number<0>{});
+        const float val=sh.down_block_scales ? d[0]*sh.down_block_scales[tile] : d[0];
+        units[lane_group==0?u*16+lane_row:Stage::Units*16]=val;
     }
 }
 
@@ -3579,12 +3608,22 @@ Glm53SharedArgs glm53_shared_args(const aiter_tensor_t& gate,
     if(has_gate)
     {
         AITER_CHECK(gate.dtype() == AITER_DTYPE_u8 &&
-                        static_cast<int64_t>(gate.numel()) == int64_t(2) * intermediate * kGlm53Hidden &&
-                        gate_scales.dtype() == AITER_DTYPE_u8 &&
-                        static_cast<int64_t>(gate_scales.numel()) == int64_t(2) * intermediate * kGlm53Hidden / 32,
-                    "GLM-5.3 IQ2R shared gate/up must be MXFP8 bytes [2I * 6144] and scales [2I * 192]");
-        sh.gate        = static_cast<const uint8_t*>(gate.data_ptr());
-        sh.gate_scales = static_cast<const uint8_t*>(gate_scales.data_ptr());
+                        static_cast<int64_t>(gate.numel()) == int64_t(2) * intermediate * kGlm53Hidden,
+                    "GLM-5.3 IQ2R shared gate/up must be FP8 bytes [2I * 6144]");
+        sh.gate = static_cast<const uint8_t*>(gate.data_ptr());
+        if(gate_scales.dtype() == AITER_DTYPE_fp32)
+        {
+            AITER_CHECK(static_cast<int64_t>(gate_scales.numel()) == int64_t(2 * intermediate / 16) * 48 * 2,
+                        "GLM-5.3 IQ2R shared gate/up block scales must be float32 [2I/16, 48, 2]");
+            sh.gate_block_scales = static_cast<const float*>(gate_scales.data_ptr());
+        }
+        else
+        {
+            AITER_CHECK(gate_scales.dtype() == AITER_DTYPE_u8 &&
+                            static_cast<int64_t>(gate_scales.numel()) == int64_t(2) * intermediate * kGlm53Hidden / 32,
+                        "GLM-5.3 IQ2R shared gate/up MXFP8 scales must be uint8 [2I * 192]");
+            sh.gate_scales = static_cast<const uint8_t*>(gate_scales.data_ptr());
+        }
     }
     if(has_down)
     {
@@ -3592,20 +3631,31 @@ Glm53SharedArgs glm53_shared_args(const aiter_tensor_t& gate,
                         static_cast<int64_t>(scatter.numel()) == int64_t(tokens) * kGlm53RouteSlots,
                     "GLM-5.3 IQ2R shared expert needs the int32 route scatter [tokens * 9]");
         AITER_CHECK(down.dtype() == AITER_DTYPE_u8 &&
-                        static_cast<int64_t>(down.numel()) == int64_t(intermediate) * kGlm53Hidden &&
-                        down_scales.dtype() == AITER_DTYPE_u8 &&
-                        static_cast<int64_t>(down_scales.numel()) == int64_t(intermediate) * kGlm53Hidden / 32,
-                    "GLM-5.3 IQ2R shared down must be MXFP8 bytes [6144 * I] and scales [6144 * I / 32]");
-        sh.scatter     = static_cast<const int32_t*>(scatter.data_ptr());
-        sh.down        = static_cast<const uint8_t*>(down.data_ptr());
-        sh.down_scales = static_cast<const uint8_t*>(down_scales.data_ptr());
+                        static_cast<int64_t>(down.numel()) == int64_t(intermediate) * kGlm53Hidden,
+                    "GLM-5.3 IQ2R shared down must be FP8 bytes [6144 * I]");
+        sh.scatter = static_cast<const int32_t*>(scatter.data_ptr());
+        sh.down    = static_cast<const uint8_t*>(down.data_ptr());
+        if(down_scales.dtype() == AITER_DTYPE_fp32)
+        {
+            AITER_CHECK(static_cast<int64_t>(down_scales.numel()) == int64_t(384) * (intermediate / 128),
+                        "GLM-5.3 IQ2R shared down block scales must be float32 [384, I/128]");
+            sh.down_block_scales = static_cast<const float*>(down_scales.data_ptr());
+        }
+        else
+        {
+            AITER_CHECK(down_scales.dtype() == AITER_DTYPE_u8 &&
+                            static_cast<int64_t>(down_scales.numel()) == int64_t(intermediate) * kGlm53Hidden / 32,
+                        "GLM-5.3 IQ2R shared down MXFP8 scales must be uint8 [6144 * I / 32]");
+            sh.down_scales = static_cast<const uint8_t*>(down_scales.data_ptr());
+        }
     }
     return sh;
 }
 
 // Shared items of a decode launch, as glm53_shared_gate_items / _down_items count them.
-int glm53_host_shared_rows(int tokens)
+int glm53_host_shared_rows(int tokens, bool block_fp8=false)
 {
+    if(block_fp8) return 16;
     return 16 * (tokens <= 32 ? 1 : tokens <= 128 ? 2 : 4);
 }
 
@@ -3735,7 +3785,7 @@ void iq2r_glm53_gate_out(const aiter_tensor_t& activations,
     int shared_blocks = 0;
     if(sh.gate != nullptr)
     {
-        const int rows = glm53_host_shared_rows(tokens);
+        const int rows = glm53_host_shared_rows(tokens, sh.gate_block_scales != nullptr);
         const int items = (tokens + rows - 1) / rows * (tp4 ? 16 : 8) * 4;
         // Own workgroups only if every workgroup is resident at once (two
         // per CU); otherwise they would start last.
@@ -3802,7 +3852,7 @@ void iq2r_glm53_down_out(const aiter_tensor_t& activations,
     int shared_blocks = 0;
     if(sh.down != nullptr)
     {
-        const int tokens = routes / kGlm53RouteSlots, rows = glm53_host_shared_rows(tokens);
+        const int tokens = routes / kGlm53RouteSlots, rows = glm53_host_shared_rows(tokens, sh.down_block_scales != nullptr);
         const int items  = (tokens + rows - 1) / rows * 48;
         if(routed_blocks + items <= 2 * static_cast<int>(get_num_cu_func()))
         {
