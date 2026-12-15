@@ -391,6 +391,70 @@ def test_glm53_moe_explicit_configs(glm53_layer, tokens, config):
     _check_moe(actual, expected)
 
 
+@pytest.mark.parametrize("tokens", [14563, 14564, 16384])
+def test_glm53_long_prefill_route_sort(tokens):
+    """A 256-route histogram needs more than 512 chunks at 14,564 tokens."""
+    from aiter.ops.iq2r import iq2r_glm53_prefill_sort_quant_out
+
+    ws = IQ2RGlm53Workspace.allocate(tokens, 512, device="cuda")
+    assert ws.max_tokens == tokens
+    hidden = torch.zeros((tokens, _HIDDEN), dtype=torch.bfloat16, device="cuda")
+    ids = torch.arange(tokens * _TOPK, device="cuda", dtype=torch.int32)
+    ids = (ids % _EXPERTS).view(tokens, _TOPK)
+    ids[:, 0] = 0  # One large bucket spans both halves of the prefix scan.
+    ids[::11, 1] = -1
+    ids[::17, 2] = _EXPERTS
+    ws.gather_indices.fill_(-1)
+    ws.scatter_indices.fill_(-2)
+    iq2r_glm53_prefill_sort_quant_out(
+        hidden,
+        ids.flatten(),
+        ws.gather_indices,
+        ws.scatter_indices,
+        ws.tasks,
+        ws.task_count,
+        ws.route_input_fp8,
+        ws.route_input_scales,
+        ws.sort_scratch,
+    )
+
+    # The ninth slot is reserved. Invalid routes sort last with no tasks.
+    slots = torch.nn.functional.pad(ids, (0, 1), value=-1).flatten()
+    valid = (slots >= 0) & (slots < _EXPERTS)
+    buckets = torch.where(valid, slots, _EXPERTS)
+    routes = torch.arange(slots.numel(), dtype=torch.int32, device="cuda")
+    gather = ws.gather_indices
+    scatter = ws.scatter_indices
+    assert torch.equal(gather.sort().values, routes)
+    assert torch.equal(buckets[gather], buckets.sort().values)
+    assert torch.equal(gather[scatter[valid]], routes[valid])
+    assert torch.all(scatter[~valid] == -1)
+
+    counts = torch.bincount(slots[valid].long(), minlength=_EXPERTS).tolist()
+    tasks = []
+    start = 0
+    for expert, count in enumerate(counts):
+        for offset in range(0, count, 64):
+            tasks.append([start + offset, min(64, count - offset), expert])
+        start += count
+    assert ws.task_count.item() == len(tasks)
+    assert ws.tasks[: len(tasks)].tolist() == tasks
+
+
+def test_glm53_large_chunk_matches_4096(glm53_layer):
+    """Keep both older codebook sizes bitwise stable at the workspace limit."""
+    layer = glm53_layer
+    tokens = 16384
+    hidden, weights, ids = _routing(tokens, 0x5310 + tokens)
+    results = []
+    for chunk in (4096, tokens):
+        workspace = IQ2RGlm53Workspace.allocate(chunk, layer.intermediate, device="cuda")
+        actual = torch.empty_like(hidden)
+        iq2r_glm53_moe_out(hidden, *layer.packed, weights, ids, actual, workspace)
+        results.append(actual)
+    assert torch.equal(*results)
+
+
 def test_glm53_moe_chunks_long_prefill(glm53_layer):
     layer = glm53_layer
     tokens = 600

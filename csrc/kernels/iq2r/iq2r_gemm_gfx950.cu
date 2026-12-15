@@ -3699,8 +3699,8 @@ void iq2r_glm53_gate_out(const aiter_tensor_t& activations,
     AITER_CHECK(grid_multiplier >= 1 && grid_multiplier <= 8, "GLM-5.3 IQ2R gate grid multiplier");
     const bool prefill = kernel == kGlm53GatePrefill;
     AITER_CHECK(prefill || kernel == kGlm53GateDecodeNoBarrier, "GLM-5.3 IQ2R gate kernel id");
-    AITER_CHECK(tokens >= 2 && tokens <= (prefill ? 4096 : 1024),
-                "GLM-5.3 IQ2R gate token range: decode 2..1024, prefill 2..4096");
+    AITER_CHECK(tokens >= 2 && tokens <= (prefill ? 16384 : 1024),
+                "GLM-5.3 IQ2R gate token range: decode 2..1024, prefill 2..16384");
     const int rows = prefill ? 64 : 16;
     glm53_check_tasks(tasks, task_count, (routes + rows - 1) / rows + std::min(routes, kGlm53Experts));
     const aiter_tensor_t none{};
@@ -3921,7 +3921,7 @@ void iq2r_glm53_down_reduce_out(const aiter_tensor_t& activations,
         data);
     const int routes = static_cast<int>(activations.size(0));
     const int tokens = routes / kGlm53RouteSlots;
-    AITER_CHECK(tokens >= 2 && tokens <= 4096, "GLM-5.3 IQ2R prefill down covers M2..4096");
+    AITER_CHECK(tokens >= 2 && tokens <= 16384, "GLM-5.3 IQ2R prefill down covers M2..16384");
     glm53_check_tasks(tasks, task_count, (routes + 63) / 64 + std::min(routes, kGlm53Experts));
     AITER_CHECK(route_output.dtype() == AITER_DTYPE_bf16 && route_output.dim() == 2 &&
                     route_output.size(0) == routes && route_output.size(1) == kGlm53Hidden,

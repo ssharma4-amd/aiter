@@ -70,7 +70,7 @@ DEFAULT_DECODE_TOKENS = 256  # untuned shapes switch to the prefill kernels abov
 # which leave the shared expert to the caller (the fused path covers up to
 # MAX_DECODE_TOKENS with the decode kernels, slower than a separate MLP).
 FUSED_SHARED_TOKENS = 256
-MAX_CHUNK_TOKENS = 4096
+MAX_CHUNK_TOKENS = 16384
 INTERMEDIATE_SIZES = (256, 512)  # TP8, TP4
 
 # Stored slabs (aiter/ops/iq2r_format.py): K tiles per slab and slab bytes of

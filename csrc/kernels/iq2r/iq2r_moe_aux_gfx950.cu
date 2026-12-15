@@ -80,15 +80,20 @@ __device__ __forceinline__ int glm53_block_scan(int x,int* waves)
     return x+prior;
 }
 
+// At most 576 chunks for 16384 tokens and nine route slots. Scan adjacent
+// pairs when one 512-thread block cannot cover every chunk independently.
+template<bool Pairs>
 __global__ __launch_bounds__(512) void glm53_sort_chunk_prefix(int32_t* histogram,int chunks)
 {
 #if defined(__gfx950__)
     __shared__ int waves[8];
-    const int expert=blockIdx.x,chunk=threadIdx.x;
+    const int expert=blockIdx.x,chunk=threadIdx.x*(Pairs ? 2 : 1);
     const int n=chunk<chunks?histogram[chunk*512+expert]:0;
-    const int prefix=glm53_block_scan(n,waves);
-    if(chunk<chunks)histogram[chunk*512+expert]=prefix-n;
-    if(chunk==511)histogram[chunks*512+expert]=prefix;
+    const int next=Pairs && chunk+1<chunks ? histogram[(chunk+1)*512+expert] : 0;
+    const int prefix=glm53_block_scan(n+next,waves);
+    if(chunk<chunks)histogram[chunk*512+expert]=prefix-n-next;
+    if(Pairs && chunk+1<chunks)histogram[(chunk+1)*512+expert]=prefix-next;
+    if(threadIdx.x==511)histogram[chunks*512+expert]=prefix;
 #endif
 }
 
@@ -553,7 +558,7 @@ void iq2r_glm53_sort_quant_out(const aiter_tensor_t& input,
     HIP_CALL_LAUNCH(hipGetLastError());
 }
 
-// Prefill front end for 2..4096 tokens. Route sort: per-chunk expert
+// Prefill front end for 2..16384 tokens. Route sort: per-chunk expert
 // histograms, a column-wise prefix over chunks, an expert prefix that emits
 // M64 tasks, then a stable scatter. Each token row is quantized once.
 void iq2r_glm53_prefill_sort_quant_out(const aiter_tensor_t& input,
@@ -569,7 +574,7 @@ void iq2r_glm53_prefill_sort_quant_out(const aiter_tensor_t& input,
     iq2r_check_gfx950();
     constexpr int kTaskRows = 64;
     const int device        = input.device_id;
-    glm53_check_input(input, 2, 4096);
+    glm53_check_input(input, 2, 16384);
     const int tokens        = static_cast<int>(input.size(0));
     const int64_t routes    = static_cast<int64_t>(tokens) * kGlm53RouteSlots;
     glm53_check_routes({&topk_ids}, device, static_cast<int64_t>(tokens) * kGlm53TopK);
@@ -592,7 +597,8 @@ void iq2r_glm53_prefill_sort_quant_out(const aiter_tensor_t& input,
     hipLaunchKernelGGL(glm53_sort_histogram, dim3(chunks), dim3(256), 0, stream, ids, scatter, histogram, count);
     // One block per bucket: 256 experts and the invalid routes.
     hipLaunchKernelGGL(
-        glm53_sort_chunk_prefix, dim3(kGlm53Experts + 1), dim3(512), 0, stream, histogram, chunks);
+        (chunks > 512 ? glm53_sort_chunk_prefix<true> : glm53_sort_chunk_prefix<false>),
+        dim3(kGlm53Experts + 1), dim3(512), 0, stream, histogram, chunks);
     hipLaunchKernelGGL(glm53_sort_expert_prefix,
                        dim3(1),
                        dim3(512),
