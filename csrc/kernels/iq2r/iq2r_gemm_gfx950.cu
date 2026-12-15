@@ -753,9 +753,8 @@ __device__ __forceinline__ int2 glm53_shared_span(const Glm53SharedArgs& sh)
 
 // Tokens per shared item, 16 * MA: larger batches put more tokens on each
 // weight read (the gate and down weights are re-read once per item row).
-__device__ __forceinline__ int glm53_shared_ma(int tokens, bool block_fp8=false)
+__host__ __device__ __forceinline__ int glm53_shared_ma(int tokens)
 {
-    if(block_fp8) return 1;
     return tokens<=32 ? 1 : tokens<=128 ? 2 : 4;
 }
 
@@ -764,7 +763,7 @@ __device__ __forceinline__ int glm53_shared_ma(int tokens, bool block_fp8=false)
 template<int NT>
 __device__ __forceinline__ int glm53_shared_gate_items(const Glm53SharedArgs& sh)
 {
-    const int rows=16*glm53_shared_ma(sh.tokens, sh.gate_block_scales!=nullptr);
+    const int rows=16*glm53_shared_ma(sh.tokens);
     return sh.gate!=nullptr ? (sh.tokens+rows-1)/rows*NT*4 : 0;
 }
 
@@ -790,6 +789,9 @@ __device__ void glm53_shared_gate_item_ma(const Glm53SharedArgs& sh,const opus::
     }
     const uint8_t* weights=sh.gate+(static_cast<int64_t>(n_tile*48+kt0)*4+atom)*2048+lane*32;
     const uint8_t* weight_scales=sh.gate_scales ? sh.gate_scales+static_cast<int64_t>(n_tile*48+kt0)*256+lane*4+atom : nullptr;
+    // Select the weight format with the wave-uniform argument throughout.
+    // Testing the lane-adjusted pointer around the scaled MFMA can corrupt
+    // the second and later 16-token tiles on gfx950.
     const float* block_scales=sh.gate_block_scales ? sh.gate_block_scales+(static_cast<int64_t>(n_atom)*48+kt0)*2+(lane_row&1) : nullptr;
     auto mma=opus::mfma<opus::fp8_t,opus::fp8_t,opus::fp32_t,16,16,128>{};
     opus::vector_t<float,4> acc[MA]={};
@@ -806,7 +808,7 @@ __device__ void glm53_shared_gate_item_ma(const Glm53SharedArgs& sh,const opus::
             *reinterpret_cast<uint4*>(b[j].bytes)=*reinterpret_cast<const uint4*>(weights+i*8192);
             *reinterpret_cast<uint4*>(b[j].bytes+16)=*reinterpret_cast<const uint4*>(weights+i*8192+16);
             sb[j]=weight_scales ? weight_scales[i*256] : 127u;
-            bs[j]=block_scales ? block_scales[i*2] : 1.0f;
+            bs[j]=sh.gate_block_scales ? block_scales[i*2] : 1.0f;
 #pragma unroll
             for(int m=0;m<MA;++m)
             {
@@ -820,7 +822,7 @@ __device__ void glm53_shared_gate_item_ma(const Glm53SharedArgs& sh,const opus::
 #pragma unroll
             for(int m=0;m<MA;++m)
             {
-                if(block_scales)
+                if(sh.gate_block_scales)
                 {
                     opus::vector_t<float,4> z = {0.0f, 0.0f, 0.0f, 0.0f};
                     asm volatile("" : "+v"(z));
@@ -864,7 +866,7 @@ template<int NT,int Step>
 __device__ __forceinline__ void glm53_shared_gate_item(const Glm53SharedArgs& sh,const opus::fp8_t* activations,
                                                        const uint8_t* scales,int item,float* lds)
 {
-    const int ma=glm53_shared_ma(sh.tokens, sh.gate_block_scales!=nullptr);
+    const int ma=glm53_shared_ma(sh.tokens);
     if(ma==1) glm53_shared_gate_item_ma<NT,Step,1>(sh,activations,scales,item,lds);
     else if(ma==2) glm53_shared_gate_item_ma<NT,1,2>(sh,activations,scales,item,lds);
     else glm53_shared_gate_item_ma<NT,1,4>(sh,activations,scales,item,lds);
@@ -1458,7 +1460,7 @@ __device__ __forceinline__ void glm53_down_tp4_triplet(
 // token order).
 __device__ __forceinline__ int glm53_shared_down_items(const Glm53SharedArgs& sh)
 {
-    const int rows=16*glm53_shared_ma(sh.tokens, sh.down_block_scales!=nullptr);
+    const int rows=16*glm53_shared_ma(sh.tokens);
     return sh.down!=nullptr ? (sh.tokens+rows-1)/rows*48 : 0;
 }
 
@@ -1528,7 +1530,7 @@ __device__ void glm53_shared_down_item_ma(const Glm53SharedArgs& sh,__hip_bfloat
 template<int KT>
 __device__ __forceinline__ void glm53_shared_down_item(const Glm53SharedArgs& sh,__hip_bfloat16* output,int rows,int item)
 {
-    const int ma=glm53_shared_ma(sh.tokens, sh.down_block_scales!=nullptr);
+    const int ma=glm53_shared_ma(sh.tokens);
     if(ma==1) glm53_shared_down_item_ma<KT,1>(sh,output,rows,item);
     else if(ma==2) glm53_shared_down_item_ma<KT,2>(sh,output,rows,item);
     else glm53_shared_down_item_ma<KT,4>(sh,output,rows,item);
@@ -3600,13 +3602,6 @@ Glm53SharedArgs glm53_shared_args(const aiter_tensor_t& gate,
     return sh;
 }
 
-// Shared items of a decode launch, as glm53_shared_gate_items / _down_items count them.
-int glm53_host_shared_rows(int tokens, bool block_fp8=false)
-{
-    if(block_fp8) return 16;
-    return 16 * (tokens <= 32 ? 1 : tokens <= 128 ? 2 : 4);
-}
-
 // Down K (256 or 512) and codebook size (512 or 1024) of a packed down stack.
 struct Glm53DownShape { int intermediate; int entries; };
 
@@ -3733,7 +3728,7 @@ void iq2r_glm53_gate_out(const aiter_tensor_t& activations,
     int shared_blocks = 0;
     if(sh.gate != nullptr)
     {
-        const int rows = glm53_host_shared_rows(tokens, sh.gate_block_scales != nullptr);
+        const int rows = 16 * glm53_shared_ma(tokens);
         const int items = (tokens + rows - 1) / rows * (tp4 ? 16 : 8) * 4;
         // Own workgroups only if every workgroup is resident at once (two
         // per CU); otherwise they would start last.
@@ -3800,7 +3795,7 @@ void iq2r_glm53_down_out(const aiter_tensor_t& activations,
     int shared_blocks = 0;
     if(sh.down != nullptr)
     {
-        const int tokens = routes / kGlm53RouteSlots, rows = glm53_host_shared_rows(tokens, sh.down_block_scales != nullptr);
+        const int tokens = routes / kGlm53RouteSlots, rows = 16 * glm53_shared_ma(tokens);
         const int items  = (tokens + rows - 1) / rows * 48;
         if(routed_blocks + items <= 2 * static_cast<int>(get_num_cu_func()))
         {
