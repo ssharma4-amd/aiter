@@ -391,6 +391,55 @@ def test_glm53_moe_explicit_configs(glm53_layer, tokens, config):
     _check_moe(actual, expected)
 
 
+@pytest.mark.parametrize("tokens", [2, 3, 4, 5])
+@pytest.mark.parametrize("shared", [False, True])
+def test_glm53_small_route_sort(tokens, shared):
+    """Check the single-wave sort, its fallback and a split gate task."""
+    from aiter.ops.iq2r import iq2r_glm53_sort_quant_out
+
+    ws = IQ2RGlm53Workspace.allocate(tokens, 512, device="cuda")
+    hidden = torch.zeros((tokens, _HIDDEN), dtype=torch.bfloat16, device="cuda")
+    ids = torch.full((tokens, _TOPK), 17, device="cuda", dtype=torch.int32)
+    ids[:, 1] = 5
+    ids[0, 2] = -1
+    ids[-1, 7] = _EXPERTS
+    iq2r_glm53_sort_quant_out(
+        hidden,
+        ids.flatten(),
+        ws.gather_indices,
+        ws.scatter_indices,
+        ws.tasks,
+        ws.task_count,
+        ws.route_input_fp8[:tokens],
+        ws.route_input_scales[:tokens],
+        ws.gate_tasks,
+        ws.gate_task_count,
+        int(shared),
+    )
+
+    slots = torch.nn.functional.pad(ids, (0, 1), value=-1).flatten()
+    valid = (slots >= 0) & (slots < _EXPERTS)
+    routes = torch.arange(tokens * 9, dtype=torch.int32, device="cuda")
+    gather = ws.gather_indices
+    scatter = ws.scatter_indices
+    assert torch.equal(gather.sort().values, routes)
+    assert torch.equal(slots[gather[: valid.sum().item()]], slots[valid].sort().values)
+    if shared:
+        assert torch.equal(scatter[8::9], valid.sum() + routes[:tokens])
+        valid[8::9] = True
+    assert torch.equal(gather[scatter[valid]], routes[valid])
+    assert torch.all(scatter[~valid] == -1)
+    for rows, tasks, n in [
+        (16, ws.gate_tasks, ws.gate_task_count),
+        (32, ws.tasks, ws.task_count),
+    ]:
+        expected = [[0, tokens, 5]]
+        count = tokens * 7 - 2
+        for offset in range(0, count, rows):
+            expected.append([tokens + offset, min(rows, count - offset), 17])
+        assert tasks[: n.item()].tolist() == expected
+
+
 @pytest.mark.parametrize("tokens", [14563, 14564, 16384])
 def test_glm53_long_prefill_route_sort(tokens):
     """A 256-route histogram needs more than 512 chunks at 14,564 tokens."""

@@ -341,6 +341,73 @@ __device__ __forceinline__ void glm53_sort_routes(
     }
 }
 
+// Single wave for 2..8 tokens. Each lane represents one of the eight
+// routed slots. A mask for each ID bit yields the equal and smaller keys.
+__device__ __forceinline__ void glm53_sort_one_wave(
+    const int32_t* ids,int32_t* gather,int32_t* scatter,
+    int32_t* tasks,int32_t* count,int32_t* gate_tasks,int32_t* gate_count,
+    int tokens,int shared)
+{
+    const int lane=threadIdx.x;
+    if(lane>=64)return;
+    const int id=lane<tokens*8 ? ids[lane] : -1;
+    const bool valid=static_cast<unsigned int>(id)<256;
+    const uint64_t active=__ballot(valid);
+    const uint64_t prior=(1ull<<lane)-1;
+    uint64_t less=0,same=active;
+#pragma unroll
+    for(int bit=7;bit>=0;--bit)
+    {
+        const bool has=(id>>bit)&1;
+        const uint64_t ones=__ballot(has);
+        less|=has ? (same&~ones) : 0;
+        same&=has ? ones : ~ones;
+    }
+    const int ordinal=__popcll(same&prior);
+    const int first=__popcll(less);
+    const int length=__popcll(same);
+    const int total=__popcll(active);
+    const uint64_t heads16=__ballot(valid && (ordinal&15)==0);
+    const uint64_t heads32=__ballot(valid && (ordinal&31)==0);
+    if(lane==0)
+    {
+        gate_count[0]=__popcll(heads16);
+        count[0]=__popcll(heads32);
+    }
+    if(lane<tokens)
+    {
+        const int slot=lane*9+8;
+        gather[total+lane]=slot;
+        scatter[slot]=shared ? total+lane : -1;
+    }
+    if(lane>=tokens*8)return;
+    const int slot=lane+lane/8;
+    if(!valid)
+    {
+        gather[total+tokens+__popcll(prior&~active)]=slot;
+        scatter[slot]=-1;
+        return;
+    }
+    const int sorted=first+ordinal;
+    gather[sorted]=slot;
+    scatter[slot]=sorted;
+    // Repeated IDs can produce more than 16 rows even at eight tokens.
+    if((ordinal&15)==0)
+    {
+        const int offset=(__popcll(heads16&less)+ordinal/16)*3;
+        gate_tasks[offset]=sorted;
+        gate_tasks[offset+1]=min(16,length-ordinal);
+        gate_tasks[offset+2]=id;
+    }
+    if((ordinal&31)==0)
+    {
+        const int offset=(__popcll(heads32&less)+ordinal/32)*3;
+        tasks[offset]=sorted;
+        tasks[offset+1]=min(32,length-ordinal);
+        tasks[offset+2]=id;
+    }
+}
+
 // CTA 0 sorts the routes while the other CTAs quantize each token once; the
 // gate GEMM gathers token rows through the sorted route order.
 __global__ __launch_bounds__(256) void glm53_sort_quant_kernel(
@@ -350,7 +417,9 @@ __global__ __launch_bounds__(256) void glm53_sort_quant_kernel(
     int shared)
 {
 #if defined(__gfx950__)
-    if(blockIdx.x==0)
+    if(blockIdx.x==0 && tokens<=4)
+        glm53_sort_one_wave(ids,gather,scatter,tasks,count,gate_tasks,gate_count,tokens,shared);
+    else if(blockIdx.x==0)
         glm53_sort_routes(ids,gather,scatter,tasks,count,
             tokens*kGlm53RouteSlots,capacity,gate_tasks,gate_count,gate_capacity,shared);
     else
