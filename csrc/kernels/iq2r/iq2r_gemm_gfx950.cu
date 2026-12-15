@@ -446,11 +446,11 @@ __device__ __forceinline__ uint32_t iq2r_triplet_meta(const IQ2RCompressedTriple
 
 __device__ __forceinline__ uint32_t iq2r_v5_reconstruct_signs(uint32_t signs_lev)
 {
-    uint32_t p = (signs_lev ^ (signs_lev >> 8) ^ (signs_lev >> 16)) & 0xFFu;
+    const uint32_t clean = signs_lev & 0x55FFFFFFu;
+    uint32_t p = clean ^ (clean >> 16);
+    p ^= (p >> 8);
     p ^= (p >> 1);
-    const uint32_t b3_even = (signs_lev >> 24) & 0x55u;
-    const uint32_t parity_odd = ((p ^ b3_even) & 0x55u) << 25;
-    return (signs_lev & 0x55FFFFFFu) | parity_odd;
+    return clean | ((p & 0x55u) << 25);
 }
 
 __device__ __forceinline__ opus::i32x8_t iq2r_v5_decode_atom(
@@ -3212,59 +3212,7 @@ __device__ __forceinline__ void glm53_cross_k_decode_mfma(
 {
     if constexpr(Entries==64)
     {
-        auto issue_v5=[&](const IQ2RCompressedQuad& q,int a,uint64_t (&dst)[4],const IQ2RLevels& lv)
-        {
-            const uint32_t idx_lo=a==0?q.first.x:a==1?q.first.z:a==2?q.second.x:q.second.z;
-            const uint32_t idx_hi=a==0?(q.metadata&0xFFFFu):a==1?(q.metadata>>16):a==2?(q.ext&0xFFFFu):(q.ext>>16);
-            const uint32_t* b0=reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(codebook)+iq2r_copy_offset<Classes>(lv.low,a));
-            const uint32_t* b1=reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(codebook)+iq2r_copy_offset<Classes>(lv.high,a));
-            uint32_t w0=b0[idx_lo&63u];
-            uint32_t w1=b0[(idx_lo>>6)&63u];
-            uint32_t w2=b0[(idx_lo>>12)&63u];
-            uint32_t w3=b0[(idx_lo>>18)&63u];
-            uint32_t w4=b1[(idx_lo>>24)&63u];
-            uint32_t w5=b1[(idx_lo>>30)|((idx_hi&15u)<<2)];
-            uint32_t w6=b1[(idx_hi>>4)&63u];
-            uint32_t w7=b1[(idx_hi>>10)&63u];
-            dst[0]=(static_cast<uint64_t>(w1)<<32)|w0;
-            dst[1]=(static_cast<uint64_t>(w3)<<32)|w2;
-            dst[2]=(static_cast<uint64_t>(w5)<<32)|w4;
-            dst[3]=(static_cast<uint64_t>(w7)<<32)|w6;
-        };
-        const uint32_t meta=iq2r_v5_quad_metadata(compressed);
-        const IQ2RLevels levels=first_k ? iq2r_levels<Classes,64>(meta) : carried;
-        const IQ2RLevels next_levels=next_k ? iq2r_levels<Classes,64>(iq2r_v5_quad_metadata(next)) : levels;
-        bases=iq2r_scale_bytes<Classes>(bases,meta);
-        if(first_k) issue_v5(compressed, 0, pending, levels);
-#pragma unroll
-        for(int atom=0;atom<4;++atom)
-        {
-            uint64_t mag[4];
-#pragma unroll
-            for(int i=0;i<4;++i) mag[i]=pending[i];
-            if(atom<3) issue_v5(compressed, atom+1, pending, levels);
-            else if(next_k) issue_v5(next, 0, pending, next_levels);
-            const uint32_t signs_lev=atom==0?compressed.first.y:atom==1?compressed.first.w:atom==2?compressed.second.y:compressed.second.w;
-            const uint32_t full_signs=iq2r_v5_reconstruct_signs(signs_lev);
-            const uint64_t sign_pair=glm53_sign_pair(full_signs);
-            union { opus::i32x8_t words; uint64_t codewords[4]; } decoded;
-            decoded.codewords[0]=glm53_sign_word<0>(mag[0],sign_pair);
-            decoded.codewords[1]=glm53_sign_word<1>(mag[1],sign_pair);
-            decoded.codewords[2]=glm53_sign_word<2>(mag[2],sign_pair);
-            decoded.codewords[3]=glm53_sign_word<3>(mag[3],sign_pair);
-#pragma unroll
-            for(int m=0;m<MAtoms;++m)
-            {
-                if(m>=active_m)continue;
-                auto mma=opus::mfma<opus::fp8_t,opus::fp8_t,opus::fp32_t,16,16,128>{};
-                auto& acc=accumulators[m][atom];
-                if(atom==0) acc=mma(activation[m].words,decoded.words,acc,scale_a[m],bases,opus::number<0>{},opus::number<0>{});
-                else if(atom==1) acc=mma(activation[m].words,decoded.words,acc,scale_a[m],bases,opus::number<0>{},opus::number<1>{});
-                else if(atom==2) acc=mma(activation[m].words,decoded.words,acc,scale_a[m],bases,opus::number<0>{},opus::number<2>{});
-                else acc=mma(activation[m].words,decoded.words,acc,scale_a[m],bases,opus::number<0>{},opus::number<3>{});
-            }
-        }
-        carried=next_levels;
+        glm53_quad_decode_mfma<MAtoms,Classes,Entries>(compressed,codebook,bases,activation,scale_a,accumulators,active_m,v5_sign_lut);
         return;
     }
     const IQ2RLevels levels=carried;
