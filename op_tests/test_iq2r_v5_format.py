@@ -5,7 +5,6 @@
 parity reconstruction, and TP4/TP8 slicing commutativity across all 75 layers."""
 
 import os
-import sys
 
 import pytest
 import torch
@@ -22,15 +21,14 @@ from aiter.ops.iq2r_v5 import (
     iq2r_v5_unpack_matrix,
 )
 
-S4_DIR = "/dev/shm/p1_distill/s4_6bit_par"
-P1_DIR = "/home/ssharma4/2-bit-Upstream/GLM5.3_Integration/experiments/iq2r-v4-20261130/p1_distill"
+# Encoded R3 layers (compile_v5 encode output); the tests that read them skip without it.
+S4_DIR = os.environ.get("IQ2R_V5_ENCODE_DIR", "/dev/shm/p1_distill/s4_6bit_par")
 
 
 def _load_ref_materialize():
-    if P1_DIR not in sys.path:
-        sys.path.insert(0, P1_DIR)
-    import s4_split4d_encode as S4
-    return S4.materialize_split4d
+    from aiter.quantization.iq2r.glm5.split4d import materialize_split4d
+
+    return materialize_split4d
 
 
 def test_v5_sizes_and_bpw():

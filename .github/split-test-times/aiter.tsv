@@ -128,6 +128,7 @@ op_tests/test_iq2r_glm53_unpack.py	5
 op_tests/test_iq2r_glm5_calibrate.py	5
 op_tests/test_iq2r_glm5_compile.py	5
 op_tests/test_iq2r_ldlq.py	5
+op_tests/test_iq2r_split4d.py	5
 op_tests/test_iq2r_v5_format.py	5
 op_tests/test_iq2r_v5_lookup.py	5
 op_tests/test_iq2r_v5_shared.py	5
