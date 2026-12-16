@@ -161,4 +161,18 @@ void iq2r_glm53_down_reduce_add_out(const aiter_tensor_t& activations,
                                 int64_t chunks,
                                 const aiter_tensor_t& shared_add);
 
+void iq2r_glm53_down_reduce_add_ordered_out(const aiter_tensor_t& activations,
+                                const aiter_tensor_t& scales,
+                                const aiter_tensor_t& data,
+                                const aiter_tensor_t& auxiliary,
+                                const aiter_tensor_t& tasks,
+                                const aiter_tensor_t& task_count,
+                                aiter_tensor_t& route_output,
+                                const aiter_tensor_t& scatter,
+                                const aiter_tensor_t& route_weights,
+                                aiter_tensor_t& output,
+                                int64_t chunks,
+                                const aiter_tensor_t& shared_add,
+                                const aiter_tensor_t& output_order);
+
 } // namespace aiter

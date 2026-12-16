@@ -45,6 +45,7 @@ from .ops.iq2r_format import iq2r_data_bytes
 from .ops.iq2r import (
     iq2r_glm53_down_out,
     iq2r_glm53_down_reduce_add_out,
+    iq2r_glm53_down_reduce_add_ordered_out,
     iq2r_glm53_down_reduce_out,
     iq2r_glm53_down_route9_out,
     iq2r_glm53_gate_m1_out,
@@ -982,6 +983,7 @@ def iq2r_glm53_moe_out(
     shared: IQ2RGlm53Shared | None = None,
     shared_add: Tensor | None = None,
     shared_ready: torch.cuda.Event | None = None,
+    output_order: Tensor | None = None,
     router: IQ2RGlm53Router | None = None,
 ) -> None:
     """Routed GLM-5.3 MoE on packed weights: ``output = sum_k w_k * expert_k(x)``,
@@ -1010,6 +1012,12 @@ def iq2r_glm53_moe_out(
         raise ValueError(
             f"the fused shared expert covers up to {MAX_DECODE_TOKENS} tokens, not {tokens}"
         )
+    if output_order is not None:
+        if (shared_add is None or not MAX_DECODE_TOKENS < tokens <= workspace.max_tokens
+                or tokens % 16 or output_order.dtype != torch.int32
+                or output_order.shape != (tokens * 3 // 16,) or not output_order.is_contiguous()
+                or output_order.device != output.device):
+            raise ValueError("output_order requires a prefill shared add and a 64 KiB slab permutation")
     if shared_add is not None:
         if shared is not None:
             raise ValueError("a separate shared output cannot be combined with a fused expert")
@@ -1158,8 +1166,10 @@ def iq2r_glm53_moe_out(
         )  # fmt: skip
         if shared_add is None:
             iq2r_glm53_down_reduce_out(*down_args)
-        else:
+        elif output_order is None:
             iq2r_glm53_down_reduce_add_out(*down_args, shared_add)
+        else:
+            iq2r_glm53_down_reduce_add_ordered_out(*down_args, shared_add, output_order)
         return
 
     if config.down_kernel == "route9":
