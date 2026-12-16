@@ -9,10 +9,9 @@ from aiter.ops.iq2r_v5 import iq2r_v5_aux_bytes, iq2r_v5_down_bytes, iq2r_v5_gat
 from aiter.ops.iq2r_v5_lookup import iq2r_v5_gate_lookup, iq2r_v5_down_lookup
 
 
-def test_lookup_rejects_non_tp4():
+def test_lookup_rejects_unsupported_widths():
     with pytest.raises(ValueError, match="TP4"):
-        iq2r_v5_gate_lookup(torch.empty((256, iq2r_v5_gate_bytes(512)), device="meta", dtype=torch.uint8))
-
+        iq2r_v5_gate_lookup(torch.empty((256, iq2r_v5_gate_bytes(256)), device="meta", dtype=torch.uint8))
 
     with pytest.raises(ValueError, match="TP4"):
         iq2r_v5_down_lookup(torch.empty((256, iq2r_v5_down_bytes(6144, 256)), device="meta", dtype=torch.uint8))
@@ -23,7 +22,8 @@ def test_lookup_rejects_non_tp4():
     or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName,
     reason="requires gfx950",
 )
-def test_lookup_expert_stride_and_kernels():
+@pytest.mark.parametrize("intermediate", [256, 512])
+def test_lookup_expert_stride_and_kernels(intermediate):
     gen = torch.Generator(device="cuda").manual_seed(5316)
 
     def data(width):
@@ -36,16 +36,22 @@ def test_lookup_expert_stride_and_kernels():
         a[:, -8:].view(torch.float32).fill_(1)
         return a
 
-    original = data(iq2r_v5_gate_bytes(1024))
+    original = data(iq2r_v5_gate_bytes(2 * intermediate))
     gate = iq2r_v5_gate_lookup(original)
-    assert gate.shape == (256, 16, 48, 640) and gate.dtype == torch.int32
+    assert gate.shape == (256, intermediate // 32, 48, 640) and gate.dtype == torch.int32
     assert gate.nbytes == original.nbytes and gate.data_ptr() != original.data_ptr()
-    weights = (aux(1024, 6144, True), data(iq2r_v5_down_bytes(6144, 512)), aux(6144, 512, False))
-    down = iq2r_v5_down_lookup(weights[1])
-    assert down.shape == (256, 128, 4, 480) and down.dtype == torch.int32
-    assert down.nbytes == weights[1].nbytes and down.data_ptr() != weights[1].data_ptr()
-    workspace = IQ2RGlm53Workspace.allocate(2048, 512, device="cuda")
-    for m in (1, 2, 4, 8, 128, 256, 2048):
+    weights = (
+        aux(2 * intermediate, 6144, True),
+        data(iq2r_v5_down_bytes(6144, intermediate)),
+        aux(6144, intermediate, False),
+    )
+    down = weights[1]
+    if intermediate == 512:
+        down = iq2r_v5_down_lookup(weights[1])
+        assert down.shape == (256, 128, 4, 480) and down.dtype == torch.int32
+        assert down.nbytes == weights[1].nbytes and down.data_ptr() != weights[1].data_ptr()
+    workspace = IQ2RGlm53Workspace.allocate(2048, intermediate, device="cuda")
+    for m in (1, 2, 3, 4, 8, 16, 17, 128, 256, 2048):
         x = torch.randn(m, 6144, device="cuda", generator=gen).bfloat16()
         scale = torch.rand(m, 8, device="cuda", generator=gen)
         # Force nonzero expert offsets on every path, including M1.

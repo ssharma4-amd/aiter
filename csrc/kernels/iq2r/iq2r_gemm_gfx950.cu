@@ -1703,14 +1703,18 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
     opus::gmem<uint8_t> a_buffer(activations,static_cast<unsigned int>(M*K));
     opus::gmem<opus::bf16_t> out_buffer(output,static_cast<unsigned int>(M*6144*sizeof(__hip_bfloat16)));
     opus::gmem<uint8_t> scale_buffer(activation_scales,static_cast<unsigned int>(M*(K/32)));
+    // The signed TP4 launch assigns dedicated shared blocks first. Avoid
+    // serializing shared work with the first tasks in the routed loop.
+    const int leading=Signed && sh.routed_blocks>0 ? static_cast<int>(gridDim.x)-sh.routed_blocks : 0;
+    const int routed_id=static_cast<int>(blockIdx.x)-leading;
     {
-        const int2 span=glm53_shared_span(sh);
+        const int2 span=leading ? make_int2(static_cast<int>(blockIdx.x),static_cast<int>(gridDim.x)) : glm53_shared_span(sh);
         for(int item=span.x;item>=0 && item<glm53_shared_down_items(sh);item+=span.y)
             glm53_shared_down_item<KT>(sh,output,M,item);
-        if(static_cast<int>(blockIdx.x)>=glm53_routed_grid(sh))return;
+        if(routed_id<0 || routed_id>=glm53_routed_grid(sh))return;
     }
     int previous_expert=-1;
-    for(int work=blockIdx.x;work<nt*(6144/Columns);work+=glm53_routed_grid(sh))
+    for(int work=routed_id;work<nt*(6144/Columns);work+=glm53_routed_grid(sh))
     {
         int index=work;
         if constexpr(XCD>0)
@@ -3523,7 +3527,7 @@ __global__ __launch_bounds__(512,4) void glm53_gate_decode_nobarrier_v2_kernel(
     __shared__ Storage shared;
     const int lane=threadIdx.x,wave=threadIdx.y;
     const int lane_row=lane%16,lane_group=lane/16;
-    // Only TP4 signed gates with at least four rows use leading
+    // Only signed gates with at least four rows use leading
     // shared blocks. The small grid keeps its original shared span.
     const int leading=Signed && sh.tokens>=4 && sh.routed_blocks>0
         ? static_cast<int>(gridDim.x)-sh.routed_blocks : 0;
@@ -3587,14 +3591,14 @@ __global__ __launch_bounds__(512,4) void glm53_gate_decode_nobarrier_v2_kernel(
             ext_words=iq2r_load_quad_ext<2>(data,data_bytes,n_tile,swave,lane);
             pending.ext=iq2r_quad_ext(ext_words,0);
         }
-        constexpr bool fast_v5=Entries==64 && NT==16;
+        constexpr bool fast_v5=Entries==64 && (NT==16 || Signed);
         if(new_expert)
         {
             if constexpr(Signed) iq2r_v5_signed_book<512>(shared.codebook,aux,wave*64+lane);
             else iq2r_v2_book_form<512,Entries>(shared.codebook,book_base,wave*64+lane);
             if constexpr(!fast_v5)__syncthreads();
         }
-        // For TP4 v5 this also protects the previous task's partials. The
+        // For fast v5 this also protects the previous task's partials. The
         // next item can load operands while other waves finish writing output.
         if constexpr(fast_v5)__syncthreads();
         IQ2RLevels levels=iq2r_levels<Classes,Entries>(pending.metadata);
@@ -3780,10 +3784,10 @@ Glm53GateShape glm53_gate_shape(const aiter_tensor_t& data, const aiter_tensor_t
     // A load-time, size-preserving transform has a distinct tensor
     // type and shape. Byte-packed checkpoint tensors retain their ABI.
     if(data.dtype()==AITER_DTYPE_i32 && data.dim()==4 && data.size(0)==kGlm53Experts &&
-       data.size(1)==16 && data.size(2)==48 && data.size(3)==iq2r_quad_bytes<64>()/4 &&
+       (data.size(1)==16 || data.size(1)==8) && data.size(2)==48 && data.size(3)==iq2r_quad_bytes<64>()/4 &&
        auxiliary.dtype()==AITER_DTYPE_u8 && auxiliary.dim()==2 && auxiliary.size(0)==kGlm53Experts &&
-       auxiliary.size(1)==glm53_auxiliary_bytes(1024,kGlm53Hidden,4,64))
-        return {true,64,true};
+       auxiliary.size(1)==glm53_auxiliary_bytes(data.size(1)*64,kGlm53Hidden,4,64))
+        return {data.size(1)==16,64,true};
     for(const int entries : {512, 1024, 64})
         for(const int64_t n : {1024, 512})
             if(data.dim() == 2 && data.size(1) == glm53_gate_bytes(n, entries) && auxiliary.dim() == 2 &&
@@ -3964,7 +3968,7 @@ void iq2r_glm53_gate_m1_out(const aiter_tensor_t& activations,
     const Glm53SharedArgs sh =
         glm53_shared_args(shared_gate, shared_gate_scales, none, none, none, shared_act, tp4 ? 512 : 256, 1);
     HipDeviceGuard device_guard(data.device_id);
-    const auto kernel = signed_lookup ? glm53_gate_m1_kernel<16, C, 64, true>
+    const auto kernel = signed_lookup ? (tp4 ? glm53_gate_m1_kernel<16, C, 64, true> : glm53_gate_m1_kernel<8, C, 64, true>)
                         : entries == 64 ? (tp4 ? glm53_gate_m1_kernel<16, C, 64> : glm53_gate_m1_kernel<8, C, 64>)
                         : entries == 1024 ? (tp4 ? glm53_gate_m1_kernel<16, C, 1024> : glm53_gate_m1_kernel<8, C, 1024>)
                                           : (tp4 ? glm53_gate_m1_kernel<16, C, 512> : glm53_gate_m1_kernel<8, C, 512>);
@@ -4025,8 +4029,10 @@ void iq2r_glm53_gate_out(const aiter_tensor_t& activations,
     HipDeviceGuard device_guard(data.device_id);
     const auto launch =
         signed_lookup
-            ? (prefill ? glm53_gate_prefill_kernel<4, 8, 4, 2, 16, C, 64, true>
-                       : glm53_gate_decode_nobarrier_v2_kernel<16, C, 64, true>)
+            ? (prefill ? (tp4 ? glm53_gate_prefill_kernel<4, 8, 4, 2, 16, C, 64, true>
+                              : glm53_gate_prefill_kernel<4, 8, 4, 2, 8, C, 64, true>)
+                       : (tp4 ? glm53_gate_decode_nobarrier_v2_kernel<16, C, 64, true>
+                              : glm53_gate_decode_nobarrier_v2_kernel<8, C, 64, true>))
         : entries == 64
             ? (prefill ? (tp4 ? glm53_gate_prefill_kernel<4, 8, 4, 2, 16, C, 64>
                               : glm53_gate_prefill_kernel<4, 8, 4, 2, 8, C, 64>)
@@ -4045,7 +4051,7 @@ void iq2r_glm53_gate_out(const aiter_tensor_t& activations,
     // one partial task per expert plus the complete 16-row tasks.
     const bool full_grid = signed_lookup && !prefill && tokens >= 4;
     const int routed_blocks = full_grid
-        ? 16 * std::min(8 * tokens, kGlm53Experts + (8 * tokens + 15) / 16)
+        ? (tp4 ? 16 : 8) * std::min(8 * tokens, kGlm53Experts + (8 * tokens + 15) / 16)
         : static_cast<int>(grid_multiplier) * static_cast<int>(get_num_cu_func());
     Glm53SharedArgs launch_sh = sh;
     int shared_blocks = 0;
@@ -4120,7 +4126,7 @@ void iq2r_glm53_down_out(const aiter_tensor_t& activations,
     {
         const int tokens = routes / kGlm53RouteSlots, rows = 16 * glm53_shared_ma(tokens);
         const int items  = (tokens + rows - 1) / rows * 48;
-        if(routed_blocks + items <= 2 * static_cast<int>(get_num_cu_func()))
+        if(signed_lookup || routed_blocks + items <= 2 * static_cast<int>(get_num_cu_func()))
         {
             shared_blocks           = items;
             launch_sh.routed_blocks = routed_blocks;
@@ -4152,8 +4158,10 @@ void iq2r_glm53_down_out(const aiter_tensor_t& activations,
                            grid, dim3(64, 4), 0, getCurrentHIPStream(), GLM53_DOWN_ARGS);
     if(signed_lookup)
     {
-        const auto down = kernel == kGlm53DownSingle2 ? glm53_down_tp4_kernel<4, 1, 2, 8, 4, 4, 2, C, 64, true>
-                                                      : glm53_down_tp4_kernel<4, 1, 2, 8, 4, 4, 3, C, 64, true>;
+        // Keep neighboring output tiles in linear task order. Regrouping these
+        // blocks by XCD slowed the signed table at larger decode sizes.
+        const auto down = kernel == kGlm53DownSingle2 ? glm53_down_tp4_kernel<4, 1, 2, 0, 4, 4, 2, C, 64, true>
+                                                      : glm53_down_tp4_kernel<4, 1, 2, 0, 4, 4, 3, C, 64, true>;
         hipLaunchKernelGGL(down, grid, dim3(64, 4), 0, getCurrentHIPStream(), GLM53_DOWN_ARGS);
     }
     else if(entries == 64)

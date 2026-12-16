@@ -62,21 +62,24 @@ def _lookup_kernel(x, y, gate: tl.constexpr, B: tl.constexpr):
 
 
 def iq2r_v5_gate_lookup(data: torch.Tensor) -> torch.Tensor:
-    """Reorder a TP4 v5 gate shard once after loading.
+    """Reorder a TP4 or TP8 v5 gate shard once after loading.
 
     The checkpoint and auxiliary tensor stay unchanged. The four-dimensional
     int32 result identifies the signed layout at dispatch without a device
     read. Both layouts contain 80 bits per lane per 16x128 atom.
     """
-    if data.dtype != torch.uint8 or data.shape != (256, 16 * 48 * 2560):
-        raise ValueError("expected packed GLM-5.3 TP4 v5 gate bytes")
+    if data.dtype != torch.uint8 or data.shape not in (
+        (256, 16 * 48 * 2560),
+        (256, 8 * 48 * 2560),
+    ):
+        raise ValueError("expected packed GLM-5.3 TP4 or TP8 v5 gate bytes")
     if not data.is_cuda or not data.is_contiguous() or data.data_ptr() % 4:
         raise ValueError("v5 gate must be contiguous and word-aligned on GPU")
     out = torch.empty_like(data)
     block = 256
     with torch.cuda.device(data.device):
         _lookup_kernel[(data.numel() // (10 * block),)](data, out, True, block)
-    return out.view(torch.int32).view(256, 16, 48, 640)
+    return out.view(torch.int32).view(256, -1, 48, 640)
 
 
 def iq2r_v5_down_lookup(data: torch.Tensor) -> torch.Tensor:
