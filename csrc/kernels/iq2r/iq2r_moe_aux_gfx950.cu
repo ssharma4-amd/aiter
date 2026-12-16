@@ -8,6 +8,7 @@
 #include "iq2r.h"
 #include "mx_quant_utils.h"
 #include "quant_amax_floor.h"
+#include "topk_reg_wave.h"
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
@@ -408,6 +409,42 @@ __device__ __forceinline__ void glm53_sort_one_wave(
     }
 }
 
+// One wave per token selects top-8. Wave 0 then sorts the chosen IDs
+// directly from LDS. The other workgroups quantize the same input rows.
+template <int Waves>
+__global__ __launch_bounds__(64 * Waves) void glm53_topk_sort_quant_kernel(
+    const opus::bf16_t* input, float* logits, const float* bias, float* weights, int* ids,
+    int* gather, int* scatter, int* tasks, int* count, int* gate_tasks, int* gate_count,
+    opus::fp8_t* output, uint8_t* scales, const int* valid, int tokens, float scale, int shared)
+{
+#if defined(__gfx950__)
+    const int lane = threadIdx.x;
+    const int wave = threadIdx.y;
+    if(blockIdx.x == 0)
+    {
+        __shared__ float work[Waves][kGlm53Experts + 2 * 64];
+        __shared__ int routes[Waves * kGlm53TopK];
+        if(wave < tokens)
+            topk_reg_wave<float, 4, true, false, true, false>(
+                logits, bias, weights, routes, kGlm53Experts, kGlm53TopK, kGlm53Experts,
+                kGlm53TopK, tokens, scale, true, valid, wave, work[wave]);
+        __syncthreads();
+        if(wave == 0)
+        {
+            if(lane < tokens * kGlm53TopK)
+                ids[lane] = routes[lane];
+            glm53_sort_one_wave(routes, gather, scatter, tasks, count, gate_tasks,
+                                gate_count, tokens, shared);
+        }
+    }
+    else
+    {
+        const int group = (blockIdx.x - 1) * 64 * Waves + wave * 64 + lane;
+        glm53_quant_group(input, output, scales, tokens, kGlm53Hidden, group);
+    }
+#endif
+}
+
 // In decode with up to 512 tokens, scan counts and both task sizes together.
 // At most 4096 valid rows, 376 M32 and 496 M16 tasks. All three inclusive
 // prefixes fit in 31 bits. Keep the first histogram rank to avoid a second
@@ -661,6 +698,81 @@ void iq2r_glm53_m1_route_quant_out(const aiter_tensor_t& input,
                        static_cast<opus::fp8_t*>(output.data_ptr()),
                        static_cast<uint8_t*>(scales.data_ptr()),
                        static_cast<int>(shared != 0));
+    HIP_CALL_LAUNCH(hipGetLastError());
+}
+
+void iq2r_glm53_topk_sort_quant_out(
+    const aiter_tensor_t& input,
+    const aiter_tensor_t& logits,
+    const aiter_tensor_t& bias,
+    aiter_tensor_t& topk_weights,
+    aiter_tensor_t& topk_ids,
+    aiter_tensor_t& gather_indices,
+    aiter_tensor_t& scatter_indices,
+    aiter_tensor_t& tasks,
+    aiter_tensor_t& task_count,
+    aiter_tensor_t& output,
+    aiter_tensor_t& scales,
+    aiter_tensor_t& gate_tasks,
+    aiter_tensor_t& gate_task_count,
+    int64_t shared,
+    float routed_scaling_factor,
+    std::optional<aiter_tensor_t> num_valid_rows)
+{
+    iq2r_check_gfx950();
+    const int device = input.device_id;
+    glm53_check_input(input, 2, 8);
+    const int tokens = static_cast<int>(input.size(0));
+    const int routes = tokens * kGlm53RouteSlots;
+    const auto check_fp32 = [device](const aiter_tensor_t& t, int elements) {
+        AITER_CHECK(t.is_gpu() && t.device_id == device && t.is_contiguous() &&
+                        t.dtype() == AITER_DTYPE_fp32 && t.numel() == elements,
+                    "IQ2R router expects contiguous FP32 buffers on the input device");
+    };
+    check_fp32(logits, tokens * kGlm53Experts);
+    check_fp32(bias, kGlm53Experts);
+    check_fp32(topk_weights, tokens * kGlm53TopK);
+    AITER_CHECK(logits.dim() == 2 && logits.size(1) == kGlm53Experts &&
+                    reinterpret_cast<uintptr_t>(logits.data_ptr()) % 8 == 0 &&
+                    reinterpret_cast<uintptr_t>(bias.data_ptr()) % 8 == 0,
+                "IQ2R router needs aligned [tokens, 256] logits and aligned bias");
+    AITER_CHECK(!num_valid_rows || (num_valid_rows->is_gpu() &&
+                                    num_valid_rows->device_id == device),
+                "IQ2R routing count must be on the input device");
+    const int* valid = num_valid_rows_ptr(num_valid_rows);
+    glm53_check_routes({&topk_ids}, device, tokens * kGlm53TopK);
+    glm53_check_routes({&gather_indices, &scatter_indices}, device, routes);
+    glm53_check_task_table(tasks, task_count, device, routes, 32);
+    glm53_check_task_table(gate_tasks, gate_task_count, device, routes, 16);
+    glm53_check_quant_output(output, scales, device, tokens);
+
+    HipDeviceGuard device_guard(device);
+    auto launch = [&]<int Waves>() {
+        constexpr int threads = 64 * Waves;
+        hipLaunchKernelGGL(glm53_topk_sort_quant_kernel<Waves>,
+                           dim3(1 + (tokens * kGlm53Groups + threads - 1) / threads),
+                           dim3(64, Waves), 0, getCurrentHIPStream(),
+                           static_cast<const opus::bf16_t*>(input.data_ptr()),
+                           static_cast<float*>(logits.data_ptr()),
+                           static_cast<const float*>(bias.data_ptr()),
+                           static_cast<float*>(topk_weights.data_ptr()),
+                           static_cast<int*>(topk_ids.data_ptr()),
+                           static_cast<int*>(gather_indices.data_ptr()),
+                           static_cast<int*>(scatter_indices.data_ptr()),
+                           static_cast<int*>(tasks.data_ptr()),
+                           static_cast<int*>(task_count.data_ptr()),
+                           static_cast<int*>(gate_tasks.data_ptr()),
+                           static_cast<int*>(gate_task_count.data_ptr()),
+                           static_cast<opus::fp8_t*>(output.data_ptr()),
+                           static_cast<uint8_t*>(scales.data_ptr()),
+                           valid, tokens, routed_scaling_factor, static_cast<int>(shared != 0));
+    };
+    if(tokens <= 2)
+        launch.template operator()<2>();
+    else if(tokens <= 4)
+        launch.template operator()<4>();
+    else
+        launch.template operator()<8>();
     HIP_CALL_LAUNCH(hipGetLastError());
 }
 

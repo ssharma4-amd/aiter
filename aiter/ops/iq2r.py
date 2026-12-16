@@ -27,6 +27,29 @@ def iq2r_glm53_m1_route_quant_out(
 ) -> None: ...
 
 
+@compile_ops(
+    "module_iq2r_moe", fc_name="iq2r_glm53_topk_sort_quant_out", develop=True
+)
+def iq2r_glm53_topk_sort_quant_out(
+    input: Tensor,
+    logits: Tensor,
+    bias: Tensor,
+    topk_weights: Tensor,
+    topk_ids: Tensor,
+    gather_indices: Tensor,
+    scatter_indices: Tensor,
+    tasks: Tensor,
+    task_count: Tensor,
+    output: Tensor,
+    scales: Tensor,
+    gate_tasks: Tensor,
+    gate_task_count: Tensor,
+    shared: int,
+    routed_scaling_factor: float,
+    num_valid_rows: Tensor | None = None,
+) -> None: ...
+
+
 @compile_ops("module_iq2r_moe", fc_name="iq2r_glm53_sort_quant_out", develop=True)
 def iq2r_glm53_sort_quant_out(
     input: Tensor,
@@ -181,4 +204,5 @@ __all__ = [
     "iq2r_glm53_prefill_sort_quant_out",
     "iq2r_glm53_route_reduce_out",
     "iq2r_glm53_sort_quant_out",
+    "iq2r_glm53_topk_sort_quant_out",
 ]
