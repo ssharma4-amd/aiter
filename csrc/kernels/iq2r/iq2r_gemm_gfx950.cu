@@ -2311,12 +2311,13 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
 
 // Weighted top-k sum for one N chunk of tiled prefill route outputs: one FP32
 // FMA per route in route order, then one BF16 rounding.
-template<int Chunks,int TopK,bool Add>
+template<int Chunks,int TopK,bool Add,bool Mapped=false>
 __global__ __launch_bounds__(128) void glm53_reduce_chunk_kernel(
     const __hip_bfloat16* __restrict__ route_output,
     const float* __restrict__ route_weights,const int32_t* __restrict__ scatter,
     __hip_bfloat16* __restrict__ output,int tokens,int chunk,
-    const __hip_bfloat16* __restrict__ shared_add)
+    const __hip_bfloat16* __restrict__ shared_add,
+    const int32_t* __restrict__ order)
 {
 #if defined(__gfx950__)
     constexpr int Width=6144/Chunks,Tiles=(Width+1023)/1024;
@@ -2325,6 +2326,14 @@ __global__ __launch_bounds__(128) void glm53_reduce_chunk_kernel(
     if(token>=tokens || local>=Width)return;
     const int col=chunk*Width+local;
     const int64_t offset=static_cast<int64_t>(token)*6144+col;
+    int dst=static_cast<int>(offset);
+    if constexpr(Mapped)
+    {
+        // The tile and every vector are wholly contained in one 64 KiB slab.
+        const unsigned int slab=static_cast<unsigned int>(order[__builtin_amdgcn_readfirstlane(dst>>15)]);
+        if(slab>=static_cast<unsigned int>(tokens*6144/32768))return;
+        dst=slab*32768+(dst&32767);
+    }
     opus::vector_t<opus::bf16_t,8> shared_values;
     if constexpr(Add)
         *reinterpret_cast<uint4*>(&shared_values)=*reinterpret_cast<const uint4*>(shared_add+offset);
@@ -2351,7 +2360,7 @@ __global__ __launch_bounds__(128) void glm53_reduce_chunk_kernel(
             v=__float2bfloat16(__bfloat162float(v)+static_cast<float>(shared_values[i]));
         packed[i]=__builtin_bit_cast(opus::bf16_t,v);
     }
-    *reinterpret_cast<uint4*>(output+static_cast<int64_t>(token)*6144+col)=*reinterpret_cast<const uint4*>(&packed);
+    *reinterpret_cast<uint4*>(output+dst)=*reinterpret_cast<const uint4*>(&packed);
 #endif
 }
 
@@ -3524,7 +3533,7 @@ __device__ __forceinline__ void glm53_cross_k_decode_mfma(
 // formed in LDS from its 4 KB copy 0 (iq2r_v2_book_form); the K loop uses
 // buffer descriptors with scalar offsets; weight loads are non-temporal. Two
 // workgroups share a CU.
-template<int NT,int Classes,int Entries,bool Signed=false>
+template<int NT,int Classes,int Entries,bool Signed=false,bool Full=false>
 __global__ __launch_bounds__(512,4) void glm53_gate_decode_nobarrier_v2_kernel(
     const opus::fp8_t* __restrict__ activations,
     const uint8_t* __restrict__ scales,
@@ -3547,11 +3556,21 @@ __global__ __launch_bounds__(512,4) void glm53_gate_decode_nobarrier_v2_kernel(
     __shared__ Storage shared;
     const int lane=threadIdx.x,wave=threadIdx.y;
     const int lane_row=lane%16,lane_group=lane/16;
-    // Only signed gates with at least four rows use leading
-    // shared blocks. The small grid keeps its original shared span.
-    const int leading=Signed && sh.tokens>=4 && sh.routed_blocks>0
+    // The full TP4 grid reserves one block per shared item before
+    // the routed blocks. No block needs to visit a second expert.
+    static_assert(!Full || (Signed && NT==16 && Entries==64));
+    const int leading=(Full || (Signed && sh.tokens>=4)) && sh.routed_blocks>0
         ? static_cast<int>(gridDim.x)-sh.routed_blocks : 0;
     const int routed_id=static_cast<int>(blockIdx.x)-leading;
+    if constexpr(Full)
+    {
+        if(routed_id<0)
+        {
+            glm53_shared_gate_item<NT,2>(sh,activations,scales,int(blockIdx.x),&shared.partial[0][0][0][0]);
+            return;
+        }
+    }
+    else
     {
         const int2 span=leading ? make_int2(static_cast<int>(blockIdx.x),static_cast<int>(gridDim.x))
                                 : glm53_shared_span(sh);
@@ -3566,7 +3585,7 @@ __global__ __launch_bounds__(512,4) void glm53_gate_decode_nobarrier_v2_kernel(
     const int per=(total+7)/8,tall=total%8==0?8:total%8;
     const int first=xcd<tall?xcd*per:tall*per+(xcd-tall)*(per-1);
     const int length=xcd<tall?per:per-1;
-    for(int local=rank;local<length;local+=ranks)
+    for(int local=rank;local<length;local+=(Full?length:ranks))
     {
         const int index=first+local;
         const int task=index/NT,n_tile=index%NT;
@@ -4047,7 +4066,9 @@ void iq2r_glm53_gate_out(const aiter_tensor_t& activations,
         glm53_shared_args(shared_gate, shared_gate_scales, none, none, none, shared_act, tp4 ? 512 : 256, tokens);
     AITER_CHECK(!prefill || sh.gate == nullptr, "GLM-5.3 IQ2R shared expert runs with the decode gate only");
     HipDeviceGuard device_guard(data.device_id);
+    const bool full_grid = signed_lookup && !prefill && tokens >= 4;
     const auto launch =
+        full_grid && tp4 ? glm53_gate_decode_nobarrier_v2_kernel<16, C, 64, true, true> :
         signed_lookup
             ? (prefill ? (tp4 ? glm53_gate_prefill_kernel<4, 8, 1, 6, 16, C, 64, true>
                               : glm53_gate_prefill_kernel<4, 8, 4, 2, 8, C, 64, true>)
@@ -4070,7 +4091,6 @@ void iq2r_glm53_gate_out(const aiter_tensor_t& activations,
     // Allow one partial task per expert plus all complete tasks, with
     // 16 rows in decode and 64 in prefill. TP4 prefill covers the 16
     // gate quads with four waves per block, i.e. four blocks per task.
-    const bool full_grid = signed_lookup && !prefill && tokens >= 4;
     const int routed_blocks = full_grid
         ? (tp4 ? 16 : 8) * std::min(8 * tokens, kGlm53Experts + (8 * tokens + 15) / 16)
         : (signed_lookup && prefill && tp4)
@@ -4275,7 +4295,8 @@ static void glm53_down_reduce_impl(const aiter_tensor_t& activations,
                                 const aiter_tensor_t& route_weights,
                                 aiter_tensor_t& output,
                                 int64_t chunks,
-                                const aiter_tensor_t* shared_add)
+                                const aiter_tensor_t* shared_add,
+                                const aiter_tensor_t* output_order = nullptr)
 {
     const auto [K, entries, signed_lookup] = glm53_down_shape(activations, scales, data, auxiliary);
     glm53_check_device(
@@ -4305,6 +4326,15 @@ static void glm53_down_reduce_impl(const aiter_tensor_t& activations,
                         reinterpret_cast<uintptr_t>(shared_add->data_ptr())%16==0,
                     "GLM-5.3 IQ2R shared add needs a separate BF16 [tokens, 6144] input");
         add=static_cast<const __hip_bfloat16*>(shared_add->data_ptr());
+    }
+    const int32_t* order = nullptr;
+    if(output_order != nullptr)
+    {
+        glm53_check_device({output_order}, data);
+        AITER_CHECK(add && tokens%16 == 0 && output_order->dtype() == AITER_DTYPE_i32 &&
+                        output_order->dim() == 1 && output_order->size(0) == tokens * 3 / 16,
+                    "IQ2R output order must be int32 with one entry per 64 KiB");
+        order = static_cast<const int32_t*>(output_order->data_ptr());
     }
     HipDeviceGuard device_guard(data.device_id);
     const int cus = static_cast<int>(get_num_cu_func());
@@ -4356,7 +4386,10 @@ static void glm53_down_reduce_impl(const aiter_tensor_t& activations,
 #undef GLM53_PREFILL_DOWNS
 #undef GLM53_PREFILL_DOWN
         const int width = kGlm53Hidden / static_cast<int>(chunks);
-        const auto reduce = add
+        const auto reduce = order
+            ? (chunks == 1 ? glm53_reduce_chunk_kernel<1, kGlm53TopK, true, true>
+                           : glm53_reduce_chunk_kernel<2, kGlm53TopK, true, true>)
+            : add
             ? (chunks == 1 ? glm53_reduce_chunk_kernel<1, kGlm53TopK, true>
                            : glm53_reduce_chunk_kernel<2, kGlm53TopK, true>)
             : (chunks == 1 ? glm53_reduce_chunk_kernel<1, kGlm53TopK, false>
@@ -4372,7 +4405,7 @@ static void glm53_down_reduce_impl(const aiter_tensor_t& activations,
                            static_cast<__hip_bfloat16*>(output.data_ptr()),
                            tokens,
                            chunk,
-                           add);
+                           add, order);
     }
     HIP_CALL_LAUNCH(hipGetLastError());
 }
@@ -4408,6 +4441,24 @@ void iq2r_glm53_down_reduce_add_out(const aiter_tensor_t& activations,
 {
     glm53_down_reduce_impl(activations, scales, data, auxiliary, tasks, task_count,
                            route_output, scatter, route_weights, output, chunks, &shared_add);
+}
+
+void iq2r_glm53_down_reduce_add_ordered_out(const aiter_tensor_t& activations,
+                                const aiter_tensor_t& scales,
+                                const aiter_tensor_t& data,
+                                const aiter_tensor_t& auxiliary,
+                                const aiter_tensor_t& tasks,
+                                const aiter_tensor_t& task_count,
+                                aiter_tensor_t& route_output,
+                                const aiter_tensor_t& scatter,
+                                const aiter_tensor_t& route_weights,
+                                aiter_tensor_t& output,
+                                int64_t chunks,
+                                const aiter_tensor_t& shared_add,
+                                const aiter_tensor_t& output_order)
+{
+    glm53_down_reduce_impl(activations, scales, data, auxiliary, tasks, task_count,
+                           route_output, scatter, route_weights, output, chunks, &shared_add, &output_order);
 }
 
 } // namespace aiter

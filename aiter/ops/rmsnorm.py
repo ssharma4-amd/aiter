@@ -677,6 +677,20 @@ def add_rmsnorm_quant(
 
 
 @compile_ops("module_rmsnorm_quant", develop=True)
+def add_rmsnorm_permuted(
+    out: Tensor,
+    input: Tensor,
+    residual_in: Tensor,
+    residual_out: Tensor,
+    weight: Tensor,
+    order: Tensor,
+    epsilon: float,
+) -> None:
+    """BF16 residual RMSNorm with 64 KiB input blocks indexed by order."""
+    ...
+
+
+@compile_ops("module_rmsnorm_quant", develop=True)
 def add_rmsnorm(
     out: Tensor,
     input: Tensor,
