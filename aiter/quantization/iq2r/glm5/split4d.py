@@ -58,7 +58,9 @@ def ldlq_factor_4(hessian: Tensor, damp: float = LDLQ_DAMP) -> tuple[Tensor, Ten
     k = hessian.shape[0]
     h = hessian.double()
     h = h + damp * h.diagonal().mean() * torch.eye(k, dtype=h.dtype, device=h.device)
-    u = torch.linalg.cholesky(torch.cholesky_inverse(torch.linalg.cholesky(h)), upper=True)
+    u = torch.linalg.cholesky(
+        torch.cholesky_inverse(torch.linalg.cholesky(h)), upper=True
+    )
     blocks = u.unfold(0, 4, 4).unfold(1, 4, 4).diagonal(dim1=0, dim2=1)  # [4, 4, K/4]
     inverses = torch.linalg.inv(blocks.permute(2, 0, 1))  # [K/4, 4, 4]
     return u.float().contiguous(), inverses.float().contiguous()
@@ -98,7 +100,9 @@ def seed_codebook_4d(
             0, assign, t_s.double().square()
         )
         occ = den > 0
-        book = torch.where(occ[:, None], (num / den.clamp_min(1e-30)[:, None]).float(), book)
+        book = torch.where(
+            occ[:, None], (num / den.clamp_min(1e-30)[:, None]).float(), book
+        )
         book = e4m3(book.clamp(CODEBOOK_MIN, CODEBOOK_MAX))
     return book.contiguous()
 
@@ -107,7 +111,9 @@ def _sweep_tables(book: Tensor, d_u8: Tensor):
     dev = book.device
     classes = 4
     mult = torch.tensor(LEVELS.multipliers, device=dev)
-    copies = torch.stack([e4m3(book * mult[c]) for c in range(classes)], dim=0)  # [4, E, 4]
+    copies = torch.stack(
+        [e4m3(book * mult[c]) for c in range(classes)], dim=0
+    )  # [4, E, 4]
     norms = copies.square().sum(-1)  # [4, E]
     all_levels = torch.arange(16, device=dev)
     all_classes = all_levels % classes
@@ -118,7 +124,9 @@ def _sweep_tables(book: Tensor, d_u8: Tensor):
 
 
 @torch.no_grad()
-def ldlq_level_sweep_4d(weight: Tensor, d_u8: Tensor, book: Tensor, u: Tensor, block_inverses: Tensor):
+def ldlq_level_sweep_4d(
+    weight: Tensor, d_u8: Tensor, book: Tensor, u: Tensor, block_inverses: Tensor
+):
     """LDLQ sweep with a 16-level choice per 32-weight group, no sign constraint.
 
     Returns (indices [N, K/4] u8, negative [N, K] bool, group levels [N, K/32]
@@ -127,7 +135,9 @@ def ldlq_level_sweep_4d(weight: Tensor, d_u8: Tensor, book: Tensor, u: Tensor, b
     """
     n, k = weight.shape
     dev = weight.device
-    classes, mult, copies, all_levels, all_classes, book_t, level_norms, exponent = _sweep_tables(book, d_u8)
+    classes, mult, copies, all_levels, all_classes, book_t, level_norms, exponent = (
+        _sweep_tables(book, d_u8)
+    )
     rows = torch.arange(n, device=dev)
 
     target = weight.float().clone()
@@ -146,7 +156,9 @@ def ldlq_level_sweep_4d(weight: Tensor, d_u8: Tensor, book: Tensor, u: Tensor, b
             c0 = b0 + g * 32
             gi = c0 // 32
             r0 = g * 32
-            scale = torch.exp2(exponent[:, gi][None] + (all_levels // classes).float()[:, None])  # [16, N]
+            scale = torch.exp2(
+                exponent[:, gi][None] + (all_levels // classes).float()[:, None]
+            )  # [16, N]
             t32 = block[:, r0 : r0 + 32][None].expand(16, -1, -1).clone()
             q32 = torch.empty_like(t32)
             e32 = torch.empty_like(t32)
@@ -217,7 +229,9 @@ def _forced(t, scale, want, inv, copies, book_t, level_norms, all_classes, flip_
         order = t.abs().argsort(-1)
         best = None
         for r in range(flip_k):
-            fq, fneg, fidx = _quant4(t, scale, copies, book_t, level_norms, all_classes, flip=order[..., r])
+            fq, fneg, fidx = _quant4(
+                t, scale, copies, book_t, level_norms, all_classes, flip=order[..., r]
+            )
             fe = (t - fq) @ inv
             fc = fe.square().sum(-1)
             if best is None:
@@ -233,13 +247,22 @@ def _forced(t, scale, want, inv, copies, book_t, level_norms, all_classes, flip_
                 ]
         b = bad[..., None]
         q, neg = torch.where(b, best[0], q), torch.where(b, best[1], neg)
-        idx, e, cost = torch.where(bad, best[2], idx), torch.where(b, best[3], e), torch.where(bad, best[4], cost)
+        idx, e, cost = (
+            torch.where(bad, best[2], idx),
+            torch.where(b, best[3], e),
+            torch.where(bad, best[4], cost),
+        )
     return q, neg, idx, e, cost
 
 
 @torch.no_grad()
 def ldlq_level_sweep_4d_parity(
-    weight: Tensor, d_u8: Tensor, book: Tensor, u: Tensor, block_inverses: Tensor, flip_k: int = FLIP_K
+    weight: Tensor,
+    d_u8: Tensor,
+    book: Tensor,
+    u: Tensor,
+    block_inverses: Tensor,
+    flip_k: int = FLIP_K,
 ):
     """``ldlq_level_sweep_4d`` with an even number of negatives per 8 weights.
 
@@ -248,7 +271,9 @@ def ldlq_level_sweep_4d_parity(
     """
     n, k = weight.shape
     dev = weight.device
-    classes, mult, copies, all_levels, all_classes, book_t, level_norms, exponent = _sweep_tables(book, d_u8)
+    classes, mult, copies, all_levels, all_classes, book_t, level_norms, exponent = (
+        _sweep_tables(book, d_u8)
+    )
     rows = torch.arange(n, device=dev)
     qa = (copies, book_t, level_norms, all_classes)
 
@@ -268,7 +293,9 @@ def ldlq_level_sweep_4d_parity(
             c0 = b0 + g * 32
             gi = c0 // 32
             r0 = g * 32
-            scale = torch.exp2(exponent[:, gi][None] + (all_levels // classes).float()[:, None])
+            scale = torch.exp2(
+                exponent[:, gi][None] + (all_levels // classes).float()[:, None]
+            )
             t32 = block[:, r0 : r0 + 32][None].expand(16, -1, -1).clone()
             q32 = torch.empty_like(t32)
             e32 = torch.empty_like(t32)
@@ -298,7 +325,7 @@ def ldlq_level_sweep_4d_parity(
                 take = cB < cA
                 tk = take[..., None]
 
-                def sel(a, b):
+                def sel(a, b, tk=tk):
                     return torch.where(tk, b, a)
 
                 q32[:, :, 8 * m : 8 * m + 4] = sel(qA0, qB0)
@@ -314,7 +341,9 @@ def ldlq_level_sweep_4d_parity(
                 group_cost += torch.where(take, cB, cA)
                 if m < 3:
                     ep = torch.cat([e0, e1], dim=-1)
-                    t32[:, :, 8 * m + 8 :] -= ep @ u[col0 : col0 + 8, col0 + 8 : c0 + 32]
+                    t32[:, :, 8 * m + 8 :] -= (
+                        ep @ u[col0 : col0 + 8, col0 + 8 : c0 + 32]
+                    )
             best = group_cost.argmin(0)
             q = q32[best, rows]
             e = e32[best, rows]
@@ -355,7 +384,9 @@ def encode_split4d(
     sweep_fn = ldlq_level_sweep_4d_parity if parity else ldlq_level_sweep_4d
     dev = weight.device
     n = weight.shape[0]
-    metric = (block_inverses @ block_inverses.transpose(1, 2)).diagonal(dim1=1, dim2=2)  # [K/4, 4]
+    metric = (block_inverses @ block_inverses.transpose(1, 2)).diagonal(
+        dim1=1, dim2=2
+    )  # [K/4, 4]
     book = seed_codebook_4d(weight, d_u8, levels_u8, entries, rounds=5, seed=seed)
     sweep = sweep_fn(weight, d_u8, book, u, block_inverses)
     for _ in range(rounds):

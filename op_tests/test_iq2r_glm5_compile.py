@@ -799,7 +799,7 @@ def test_compile_packs_layers_and_writes_checkpoint(
     )
     # A 1,024-entry layer decodes with 10-bit indices.
     if entries == 1024:
-        data, aux = encoded[3, "down"]
+        _, aux = encoded[3, "down"]
         assert aux.shape[1] == 1024 * 8 + _HIDDEN * (_INTERMEDIATE // 256) + 8
     # test_checkpoint_keeps_shared_expert_fp8 checks the other files.
 

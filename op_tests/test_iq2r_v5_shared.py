@@ -25,7 +25,9 @@ def test_block_fp8_shared_rows(intermediate):
     hidden = 6144
 
     def block_weight(n, k):
-        weights = torch.randn(n, k, generator=gen, device="cuda").to(torch.float8_e4m3fn)
+        weights = torch.randn(n, k, generator=gen, device="cuda").to(
+            torch.float8_e4m3fn
+        )
         scales = torch.rand(n // 128, k // 128, generator=gen, device="cuda")
         return weights, (scales + 0.5) * 0.02
 

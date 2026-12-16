@@ -10,10 +10,11 @@
 import argparse
 import itertools
 
-import aiter
 import pandas as pd
 import torch
 import torch.nn.functional as F
+
+import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.rmsnorm import add_rmsnorm_permuted, add_rmsnorm_permuted_fp8
@@ -85,7 +86,9 @@ def test_rmsnorm_permuted(m, n, slab, out):
     # The permuted read must not change a single bit.
     for name, a, b in zip(("residual_out", "norm", "q", "scale"), got, flat):
         if a is not None:
-            assert torch.equal(_bits(a), _bits(b)), f"{name}: permuted != identity order"
+            assert torch.equal(
+                _bits(a), _bits(b)
+            ), f"{name}: permuted != identity order"
 
     res_out, norm, q, scale = got
     err = checkAllclose(
@@ -178,7 +181,9 @@ def main():
             continue
         df.append(test_rmsnorm_permuted(m, n, slab, out))
     df = pd.DataFrame(df)
-    aiter.logger.info("permuted RMSNorm summary (markdown):\n%s", df.to_markdown(index=False))
+    aiter.logger.info(
+        "permuted RMSNorm summary (markdown):\n%s", df.to_markdown(index=False)
+    )
 
 
 if __name__ == "__main__":

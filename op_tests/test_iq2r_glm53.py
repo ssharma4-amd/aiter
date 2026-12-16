@@ -481,8 +481,7 @@ def test_glm53_small_route_sort(tokens, shared):
         (32, ws.tasks, ws.task_count),
     ]:
         expected = [
-            [offset, min(rows, tokens - offset), 5]
-            for offset in range(0, tokens, rows)
+            [offset, min(rows, tokens - offset), 5] for offset in range(0, tokens, rows)
         ]
         count = tokens * 7 - 2
         for offset in range(0, count, rows):
@@ -547,7 +546,9 @@ def test_glm53_large_chunk_matches_4096(glm53_layer):
     hidden, weights, ids = _routing(tokens, 0x5310 + tokens)
     results = []
     for chunk in (4096, tokens):
-        workspace = IQ2RGlm53Workspace.allocate(chunk, layer.intermediate, device="cuda")
+        workspace = IQ2RGlm53Workspace.allocate(
+            chunk, layer.intermediate, device="cuda"
+        )
         actual = torch.empty_like(hidden)
         iq2r_glm53_moe_out(hidden, *layer.packed, weights, ids, actual, workspace)
         results.append(actual)

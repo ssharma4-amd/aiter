@@ -91,9 +91,15 @@ def test_compile_v5_setup_and_pack(tmp_path):
     gen = torch.Generator().manual_seed(3)
 
     def fake_proj(n, k):
-        book = (torch.rand((1, 64, 4), generator=gen) * 2 + 0.2).to(torch.float8_e4m3fn).view(torch.uint8)
+        book = (
+            (torch.rand((1, 64, 4), generator=gen) * 2 + 0.2)
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+        )
         idx = torch.randint(0, 64, (1, n, k // 4), generator=gen, dtype=torch.uint8)
-        sgn = decode_bit7(torch.randint(0, 128, (1, n, k // 8), generator=gen, dtype=torch.uint8))
+        sgn = decode_bit7(
+            torch.randint(0, 128, (1, n, k // 8), generator=gen, dtype=torch.uint8)
+        )
         lev = torch.randint(0, 16, (1, n, k // 32), generator=gen, dtype=torch.uint8)
         d = torch.full((1, n, k // 256), 127, dtype=torch.uint8)
         g = torch.ones((1, 2), dtype=torch.float32)
@@ -108,7 +114,11 @@ def test_compile_v5_setup_and_pack(tmp_path):
         },
         enc / "layer-0003.safetensors",
     )
-    C5.pack(SimpleNamespace(encode_dir=enc, output_dir=out, layers="3", worker=0, num_workers=1))
+    C5.pack(
+        SimpleNamespace(
+            encode_dir=enc, output_dir=out, layers="3", worker=0, num_workers=1
+        )
+    )
     gu_path = out / "iq2r-layer-0003-gate-up.safetensors"
     dn_path = out / "iq2r-layer-0003-down.safetensors"
     assert gu_path.is_file() and dn_path.is_file()
@@ -120,8 +130,13 @@ def test_compile_v5_setup_and_pack(tmp_path):
         assert meta["iq2r_projection"] == "gate_up"
 
     # Base files for setup
-    save_file({"embed": torch.zeros(4, dtype=torch.float32)}, base / "model-00001-of-00001.safetensors")
-    (base / "config.json").write_text(json.dumps({"quantization_config": {"iq2r_layout": "glm53-packed-v3"}}))
+    save_file(
+        {"embed": torch.zeros(4, dtype=torch.float32)},
+        base / "model-00001-of-00001.safetensors",
+    )
+    (base / "config.json").write_text(
+        json.dumps({"quantization_config": {"iq2r_layout": "glm53-packed-v3"}})
+    )
     (base / "model.safetensors.index.json").write_text(
         json.dumps(
             {
@@ -140,4 +155,3 @@ def test_compile_v5_setup_and_pack(tmp_path):
     assert cfg["quantization_config"]["iq2r_format"] == C5.FORMAT
     idx = json.loads((out / "model.safetensors.index.json").read_text())
     assert idx["metadata"]["total_size"] > 1
-

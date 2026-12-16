@@ -650,7 +650,7 @@ def capture_glm5_hessians(
             handles = []
             for layer in layers:
 
-                def hook(module, args, layer=layer):
+                def hook(module, args, layer=layer, scored=scored, captured=captured):
                     x = args[0].reshape(-1, args[0].shape[-1])
                     rows = x[scored.to(x.device)]
                     if decision:
@@ -761,24 +761,39 @@ class DownHessianAccumulator:
         self.width = config.moe_intermediate_size
         self._layer_of = {routed_target(layer, "down"): layer for layer in self.layers}
         self.sums: dict[int, Tensor] = {}
-        self.route2 = {layer: torch.zeros(self.experts, dtype=torch.float64) for layer in self.layers}
-        self.tokens = {layer: torch.zeros(self.experts, dtype=torch.float64) for layer in self.layers}
+        self.route2 = {
+            layer: torch.zeros(self.experts, dtype=torch.float64)
+            for layer in self.layers
+        }
+        self.tokens = {
+            layer: torch.zeros(self.experts, dtype=torch.float64)
+            for layer in self.layers
+        }
         self.hit_counts: dict[str, Tensor] = {}
 
     def observe(self, target, group, values, weights=None, *, forced=False) -> None:
         layer = self._layer_of.get(target)
         if layer is None or forced or values.shape[0] == 0:
             return
-        x = values.reshape(-1, values.shape[-1]).float() * weights.reshape(-1, 1).float()
+        x = (
+            values.reshape(-1, values.shape[-1]).float()
+            * weights.reshape(-1, 1).float()
+        )
         if layer not in self.sums:
             self.sums[layer] = torch.zeros(
-                self.experts, self.width, self.width, dtype=torch.float32, device=x.device
+                self.experts,
+                self.width,
+                self.width,
+                dtype=torch.float32,
+                device=x.device,
             )
         self.sums[layer][group].addmm_(x.T, x)
         self.route2[layer][group] += weights.double().square().sum().cpu()
         self.tokens[layer][group] += x.shape[0]
 
-    def save(self, output_dir: str | os.PathLike[str], metadata: dict[str, Any]) -> dict[str, Any]:
+    def save(
+        self, output_dir: str | os.PathLike[str], metadata: dict[str, Any]
+    ) -> dict[str, Any]:
         """One file per layer: "H" [experts, I, I] FP16, each expert's H divided by
         its mean diagonal ("scale"), plus "w2" (sum r^2) and "n" (routed tokens)."""
         output_dir = Path(output_dir)
@@ -798,9 +813,16 @@ class DownHessianAccumulator:
             h /= scale.clamp_min(1e-30)[:, None, None]
             top = float(h.abs().amax())
             if top >= 60000:
-                raise RuntimeError(f"layer {layer}: normalized down Hessian max {top} overflows FP16")
+                raise RuntimeError(
+                    f"layer {layer}: normalized down Hessian max {top} overflows FP16"
+                )
             save_calibration(
-                {"H": h.half().cpu(), "scale": scale.cpu(), "w2": w2, "n": self.tokens[layer]},
+                {
+                    "H": h.half().cpu(),
+                    "scale": scale.cpu(),
+                    "w2": w2,
+                    "n": self.tokens[layer],
+                },
                 output_dir / down_hessian_file(layer),
             )
             del h
@@ -811,7 +833,9 @@ class DownHessianAccumulator:
                 "normalized_max": top,
             }
         temporary = output_dir / ".report.json.tmp"
-        temporary.write_text(json.dumps({**metadata, "layers": report}, indent=1, sort_keys=True))
+        temporary.write_text(
+            json.dumps({**metadata, "layers": report}, indent=1, sort_keys=True)
+        )
         os.replace(temporary, report_path)
         return report
 
@@ -837,7 +861,9 @@ def capture_glm5_down_hessians(
     observer.install()
     try:
         with torch.inference_mode():
-            for input_ids in token_batches(tokenizer, texts, sequence_length, max_tokens):
+            for input_ids in token_batches(
+                tokenizer, texts, sequence_length, max_tokens
+            ):
                 observer.run(input_ids.to(device))
                 fed += input_ids.numel()
                 print(f"down hessians: {fed} tokens", flush=True)
@@ -973,7 +999,9 @@ def calibrate_glm5(
     ``down_hessian_max_tokens`` in total, default no limit)."""
 
     if output is None and hessian_dir is None and down_hessian_dir is None:
-        raise ValueError("nothing to write: give an output, a hessian dir and/or a down hessian dir")
+        raise ValueError(
+            "nothing to write: give an output, a hessian dir and/or a down hessian dir"
+        )
     if decision_text_file is not None and hessian_dir is None:
         raise ValueError("the decision corpus is for the layer Hessians (hessian dir)")
 
@@ -1071,7 +1099,9 @@ def calibrate_glm5(
                 )
         payload["hessians"] = save_hessians(hessian_dir, buckets, hessian_metadata)
     if down_hessian_dir is not None:
-        down_texts = load_texts(down_hessian_text_file) if down_hessian_text_file else texts
+        down_texts = (
+            load_texts(down_hessian_text_file) if down_hessian_text_file else texts
+        )
         accumulator, fed = capture_glm5_down_hessians(
             model,
             tokenizer,
@@ -1082,8 +1112,12 @@ def calibrate_glm5(
         )
         payload["down_hessians"] = accumulator.save(
             down_hessian_dir,
-            {**model_metadata, "corpus_sha256": corpus_digest(down_texts), "token_count": fed,
-             "sequence_length": SEQUENCE_LENGTH},
+            {
+                **model_metadata,
+                "corpus_sha256": corpus_digest(down_texts),
+                "token_count": fed,
+                "sequence_length": SEQUENCE_LENGTH,
+            },
         )
     return payload
 
@@ -1143,7 +1177,11 @@ def main(argv: list[str] | None = None) -> int:
         help="token limit for the down Hessians (default 0: the whole corpus)",
     )
     args = parser.parse_args(argv)
-    if args.output is None and args.hessian_dir is None and args.down_hessian_dir is None:
+    if (
+        args.output is None
+        and args.hessian_dir is None
+        and args.down_hessian_dir is None
+    ):
         parser.error("give --output, --hessian-dir and/or --down-hessian-dir")
     if args.decision_text_file is not None and args.hessian_dir is None:
         parser.error("--decision-text-file needs --hessian-dir")

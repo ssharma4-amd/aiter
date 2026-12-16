@@ -24,7 +24,9 @@ def _lookup_kernel(x, y, gate: tl.constexpr, B: tl.constexpr):
         # A triplet stores two atoms in its first 1 KiB. The third
         # shares a 12-byte record with the first two 16-bit tails.
         off = base + tl.where(atom < 2, lane * 16 + atom * 8, 1024 + lane * 12)
-        end = base + tl.where(atom < 2, 1024 + lane * 12 + 8 + atom * 2, 1792 + lane * 2)
+        end = base + tl.where(
+            atom < 2, 1024 + lane * 12 + 8 + atom * 2, 1792 + lane * 2
+        )
     xx = x.to(tl.pointer_type(tl.uint32))
     yy = y.to(tl.pointer_type(tl.uint32))
     codes = tl.load(xx + off // 4)
@@ -58,7 +60,10 @@ def _lookup_kernel(x, y, gate: tl.constexpr, B: tl.constexpr):
             # The fourth pair wraps into bits 0 and 1 of each low word.
             even = even | (a >> 8)
             odd = odd | (b >> 8)
-            tl.store(y.to(tl.pointer_type(tl.uint16)) + end // 2, (a & 255) | ((b & 255) << 8))
+            tl.store(
+                y.to(tl.pointer_type(tl.uint16)) + end // 2,
+                (a & 255) | ((b & 255) << 8),
+            )
         else:
             even = even | (a << (2 + 10 * j))
             odd = odd | (b << (2 + 10 * j))

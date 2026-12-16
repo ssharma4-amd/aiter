@@ -41,11 +41,10 @@ from aiter import logger
 from .jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG
 from .jit.utils.chip_info import get_cu_num
 from .jit.utils.chip_info import get_gfx_runtime as get_gfx
-from .ops.iq2r_format import iq2r_data_bytes
 from .ops.iq2r import (
     iq2r_glm53_down_out,
-    iq2r_glm53_down_reduce_add_out,
     iq2r_glm53_down_reduce_add_ordered_out,
+    iq2r_glm53_down_reduce_add_out,
     iq2r_glm53_down_reduce_columns_out,
     iq2r_glm53_down_reduce_out,
     iq2r_glm53_down_route9_out,
@@ -57,6 +56,7 @@ from .ops.iq2r import (
     iq2r_glm53_sort_quant_out,
     iq2r_glm53_topk_sort_quant_out,
 )
+from .ops.iq2r_format import iq2r_data_bytes
 
 if TYPE_CHECKING:
     from .ops.iq2r_v2 import IQ2RV2Levels
@@ -681,15 +681,19 @@ def iq2r_glm53_pack_shared_block_fp8(
         return v.reshape(n // 16, k // 128, 64, 32).contiguous()
 
     nt = intermediate // 32
-    gate_values = _pack_bytes(gate_up_u8).view(nt, 4, 48, 64, 32).transpose(1, 2).contiguous()
+    gate_values = (
+        _pack_bytes(gate_up_u8).view(nt, 4, 48, 64, 32).transpose(1, 2).contiguous()
+    )
     # Each 16-row gate/up atom covers 8 gate rows and 8 up rows -> 16 atoms per 128-row block.
     g_s = gate_scale.float().repeat_interleave(16, dim=0)  # [2I/16, 48]
-    u_s = up_scale.float().repeat_interleave(16, dim=0)    # [2I/16, 48]
+    u_s = up_scale.float().repeat_interleave(16, dim=0)  # [2I/16, 48]
     gate_scales = torch.stack((g_s, u_s), dim=-1).contiguous()  # [2I/16, 48, 2]
 
     down_values = _pack_bytes(d_u8)  # [384, I/128, 64, 32]
     # Each 16-row down block -> 8 blocks per 128-row block.
-    down_scales = down_scale.float().repeat_interleave(8, dim=0).contiguous()  # [384, I/128]
+    down_scales = (
+        down_scale.float().repeat_interleave(8, dim=0).contiguous()
+    )  # [384, I/128]
 
     return IQ2RGlm53Shared(
         gate=gate_values.reshape(-1),
@@ -1008,7 +1012,9 @@ def iq2r_glm53_moe_out(
     tokens = hidden_states.shape[0]
     if router is not None:
         if not 2 <= tokens <= min(8, workspace.max_tokens) or shared_add is not None:
-            raise ValueError("IQ2R fused router needs a single decode batch of 2..8 tokens")
+            raise ValueError(
+                "IQ2R fused router needs a single decode batch of 2..8 tokens"
+            )
         if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
             raise ValueError("topk_ids must be contiguous int32 for fused routing")
     if shared is not None and tokens > MAX_DECODE_TOKENS:
@@ -1017,25 +1023,43 @@ def iq2r_glm53_moe_out(
         )
     if column_plan is not None:
         chunks, stops, ready = column_plan
-        if (tokens not in range(2048, 16385, 1024) or tokens > workspace.max_tokens
-                or workspace.intermediate_size not in (256, 512) or config is not None
-                or shared is not None or shared_add is None or output_order is None
-                or output_order.dtype != torch.int32 or output_order.device != output.device
-                or not output_order.is_contiguous() or output_order.shape != (tokens * 12,)
-                or chunks not in (2, 4, 8) or not stops or stops[-1] != chunks
-                or any(a >= b for a, b in zip((0, *stops), stops))
-                or not callable(ready)):
+        if (
+            tokens not in range(2048, 16385, 1024)
+            or tokens > workspace.max_tokens
+            or workspace.intermediate_size not in (256, 512)
+            or config is not None
+            or shared is not None
+            or shared_add is None
+            or output_order is None
+            or output_order.dtype != torch.int32
+            or output_order.device != output.device
+            or not output_order.is_contiguous()
+            or output_order.shape != (tokens * 12,)
+            or chunks not in (2, 4, 8)
+            or not stops
+            or stops[-1] != chunks
+            or any(a >= b for a, b in zip((0, *stops), stops))
+            or not callable(ready)
+        ):
             raise ValueError("invalid prefill column pipeline")
     elif output_order is not None:
-        if (shared_add is None or not MAX_DECODE_TOKENS < tokens <= workspace.max_tokens
-                or tokens % 16 or output_order.dtype != torch.int32
-                or output_order.shape not in ((tokens * 3 // 16,), (tokens * 12,))
-                or not output_order.is_contiguous()
-                or output_order.device != output.device):
-            raise ValueError("output_order requires a prefill shared add and a 1 KiB or 64 KiB slab permutation")
+        if (
+            shared_add is None
+            or not MAX_DECODE_TOKENS < tokens <= workspace.max_tokens
+            or tokens % 16
+            or output_order.dtype != torch.int32
+            or output_order.shape not in ((tokens * 3 // 16,), (tokens * 12,))
+            or not output_order.is_contiguous()
+            or output_order.device != output.device
+        ):
+            raise ValueError(
+                "output_order requires a prefill shared add and a 1 KiB or 64 KiB slab permutation"
+            )
     if shared_add is not None:
         if shared is not None:
-            raise ValueError("a separate shared output cannot be combined with a fused expert")
+            raise ValueError(
+                "a separate shared output cannot be combined with a fused expert"
+            )
         if (
             shared_add.shape != output.shape
             or shared_add.dtype != torch.bfloat16
@@ -1043,11 +1067,21 @@ def iq2r_glm53_moe_out(
             or not shared_add.is_contiguous()
             or shared_add.data_ptr() == output.data_ptr()
         ):
-            raise ValueError("shared_add must be a separate contiguous BF16 tensor matching output")
+            raise ValueError(
+                "shared_add must be a separate contiguous BF16 tensor matching output"
+            )
         if tokens > workspace.max_tokens or tokens <= MAX_DECODE_TOKENS:
             iq2r_glm53_moe_out(
-                hidden_states, gate_up_data, gate_up_auxiliary, down_data, down_auxiliary,
-                topk_weights, topk_ids, output, workspace, config=config,
+                hidden_states,
+                gate_up_data,
+                gate_up_auxiliary,
+                down_data,
+                down_auxiliary,
+                topk_weights,
+                topk_ids,
+                output,
+                workspace,
+                config=config,
             )
             if shared_ready is not None:
                 torch.cuda.current_stream().wait_event(shared_ready)
@@ -1179,9 +1213,12 @@ def iq2r_glm53_moe_out(
         # Zero selects the adaptive TP8 prefill launch. Keep explicit
         # tuning and the ordinary byte-packed gate on their existing paths.
         adaptive_tp8 = (
-            auto_config and workspace.intermediate_size == 256
-            and gate_up_data.dtype == torch.int32 and gate_up_data.ndim == 4
-            and output_order is None and tokens >= 1024
+            auto_config
+            and workspace.intermediate_size == 256
+            and gate_up_data.dtype == torch.int32
+            and gate_up_data.ndim == 4
+            and output_order is None
+            and tokens >= 1024
         )
         down_args = (
             intermediate, intermediate_scales, down_data, down_auxiliary, tasks,
@@ -1214,12 +1251,20 @@ def iq2r_glm53_moe_out(
     route_output = workspace.route_output[:routes]
     down_id = DOWN_KERNELS[config.down_kernel]
     if (
-        auto_config and shared is not None and 5 <= tokens <= 256
+        auto_config
+        and shared is not None
+        and 5 <= tokens <= 256
         and (
-            (workspace.intermediate_size == 512 and down_data.dtype == torch.int32
-             and down_data.ndim == 4)
-            or (workspace.intermediate_size == 256 and gate_up_data.dtype == torch.int32
-                and gate_up_data.ndim == 4)
+            (
+                workspace.intermediate_size == 512
+                and down_data.dtype == torch.int32
+                and down_data.ndim == 4
+            )
+            or (
+                workspace.intermediate_size == 256
+                and gate_up_data.dtype == torch.int32
+                and gate_up_data.ndim == 4
+            )
         )
     ):
         # M16 tasks already describe all routed rows in sorted order.
@@ -1239,9 +1284,9 @@ __all__ = [
     "IQ2RGlm53Shared",
     "IQ2RGlm53Workspace",
     "iq2r_glm53_config",
+    "iq2r_glm53_dequantize_shared",
     "iq2r_glm53_gate_bytes",
     "iq2r_glm53_moe_out",
-    "iq2r_glm53_dequantize_shared",
     "iq2r_glm53_pack_shared",
     "iq2r_glm53_pack_shared_block_fp8",
     "iq2r_glm53_pack_v2",

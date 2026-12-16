@@ -27,9 +27,7 @@ def iq2r_glm53_m1_route_quant_out(
 ) -> None: ...
 
 
-@compile_ops(
-    "module_iq2r_moe", fc_name="iq2r_glm53_topk_sort_quant_out", develop=True
-)
+@compile_ops("module_iq2r_moe", fc_name="iq2r_glm53_topk_sort_quant_out", develop=True)
 def iq2r_glm53_topk_sort_quant_out(
     input: Tensor,
     logits: Tensor,
@@ -194,7 +192,9 @@ def iq2r_glm53_down_reduce_add_out(
 ) -> None: ...
 
 
-@compile_ops("module_iq2r_moe", fc_name="iq2r_glm53_down_reduce_add_ordered_out", develop=True)
+@compile_ops(
+    "module_iq2r_moe", fc_name="iq2r_glm53_down_reduce_add_ordered_out", develop=True
+)
 def iq2r_glm53_down_reduce_add_ordered_out(
     activations: Tensor,
     scales: Tensor,
@@ -212,7 +212,9 @@ def iq2r_glm53_down_reduce_add_ordered_out(
 ) -> None: ...
 
 
-@compile_ops("module_iq2r_moe", fc_name="iq2r_glm53_down_reduce_columns_out", develop=True)
+@compile_ops(
+    "module_iq2r_moe", fc_name="iq2r_glm53_down_reduce_columns_out", develop=True
+)
 def iq2r_glm53_down_reduce_columns_out(
     activations: Tensor,
     scales: Tensor,
@@ -244,16 +246,16 @@ def iq2r_glm53_norm_halves_out(
 
 
 __all__ = [
-    "iq2r_glm53_norm_halves_out",
     "iq2r_glm53_down_out",
-    "iq2r_glm53_down_reduce_out",
-    "iq2r_glm53_down_reduce_add_out",
     "iq2r_glm53_down_reduce_add_ordered_out",
+    "iq2r_glm53_down_reduce_add_out",
     "iq2r_glm53_down_reduce_columns_out",
+    "iq2r_glm53_down_reduce_out",
     "iq2r_glm53_down_route9_out",
     "iq2r_glm53_gate_m1_out",
     "iq2r_glm53_gate_out",
     "iq2r_glm53_m1_route_quant_out",
+    "iq2r_glm53_norm_halves_out",
     "iq2r_glm53_prefill_sort_quant_out",
     "iq2r_glm53_route_reduce_out",
     "iq2r_glm53_sort_quant_out",

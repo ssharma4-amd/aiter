@@ -40,8 +40,10 @@ IQ2R_V5_LAYOUT = "glm53-packed-v5"
 IQ2R_V5_CODEBOOK_ENTRIES = 64
 IQ2R_V5_VECTOR_SIZE = 4
 IQ2R_V5_CLASSES = 4
-IQ2R_V5_CODEBOOK_BYTES = IQ2R_V5_CLASSES * IQ2R_V5_CODEBOOK_ENTRIES * IQ2R_V5_VECTOR_SIZE  # 1024
-IQ2R_V5_QUAD_TILE_BYTES = 2560     # 4 atoms * 64 lanes * 10 bytes
+IQ2R_V5_CODEBOOK_BYTES = (
+    IQ2R_V5_CLASSES * IQ2R_V5_CODEBOOK_ENTRIES * IQ2R_V5_VECTOR_SIZE
+)  # 1024
+IQ2R_V5_QUAD_TILE_BYTES = 2560  # 4 atoms * 64 lanes * 10 bytes
 IQ2R_V5_TRIPLET_TILE_BYTES = 1920  # 3 atoms * 64 lanes * 10 bytes
 _PARTNER = (0, 2, 1, 3)
 
@@ -75,7 +77,7 @@ def iq2r_v5_codebook_copies(book_u8: Tensor) -> Tensor:
     dev = book_u8.device
     book_f = book_u8.view(torch.float8_e4m3fn).float()
     mult = torch.tensor(IQ2R_V2_LEVELS_C4.multipliers, device=dev, dtype=torch.float32)
-    copies = (book_f.unsqueeze(-3) * mult.view(*([1] * (book_f.ndim - 2)), 4, 1, 1))
+    copies = book_f.unsqueeze(-3) * mult.view(*([1] * (book_f.ndim - 2)), 4, 1, 1)
     return copies.to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
 
 
@@ -110,7 +112,9 @@ def _lane_reorder_8vec_to_lane(x: Tensor) -> Tensor:
     # x: [E, B, A, 16(rr), KT, 4(blk), 4(pos), ...]
     tail = x.shape[6:]
     # split blk into (b_hi=blk//2, b_lo=blk%2) and pos into (p_hi=pos//2, p_lo=pos%2)
-    y = x.unflatten(5, (2, 2, 2, 2))  # [E, B, A, 16(rr), KT, b_hi, b_lo, p_hi, p_lo, *tail]
+    y = x.unflatten(
+        5, (2, 2, 2, 2)
+    )  # [E, B, A, 16(rr), KT, b_hi, b_lo, p_hi, p_lo, *tail]
     # group = 2*b_lo + p_hi -> dims (b_lo, p_hi); word = 2*b_hi + p_lo -> dims (b_hi, p_lo)
     # target: [E, B, KT, A, b_lo, p_hi, 16(rr), b_hi, p_lo, *tail]
     perm = [0, 1, 4, 2, 6, 7, 3, 5, 8] + list(range(9, 9 + len(tail)))
@@ -171,7 +175,11 @@ def iq2r_v5_pack_matrix(
 
     # 1. Indices: [E, N, K/4] -> [E, B, A, 16, KT, 16(vec8), 2(half)] -> [E, B, KT, A, 64, 8]
     idx_8 = idx_u8.reshape(e, blocks, atoms, 16, kt, 16, 2)
-    idx_lane = _lane_reorder_8vec_to_lane(idx_8).reshape(e, blocks, kt, atoms, 64, 8).to(torch.int64)
+    idx_lane = (
+        _lane_reorder_8vec_to_lane(idx_8)
+        .reshape(e, blocks, kt, atoms, 64, 8)
+        .to(torch.int64)
+    )
     # idx_lo: i0..i4 (bits 0..29) | i5[1:0] (bits 30..31)
     idx_lo = (
         idx_lane[..., 0]
@@ -183,9 +191,7 @@ def iq2r_v5_pack_matrix(
     ).to(torch.uint32)
     # idx_hi: i5[5:2] (bits 0..3) | i6 (bits 4..9) | i7 (bits 10..15)
     idx_hi = (
-        (idx_lane[..., 5] >> 2)
-        | (idx_lane[..., 6] << 4)
-        | (idx_lane[..., 7] << 10)
+        (idx_lane[..., 5] >> 2) | (idx_lane[..., 6] << 4) | (idx_lane[..., 7] << 10)
     ).to(torch.uint16)
 
     # 2. Signs: [E, N, K/8] -> [E, B, A, 16, KT, 16] -> [E, B, KT, A, 64, 4]
@@ -198,8 +204,10 @@ def iq2r_v5_pack_matrix(
     # 3. Levels: partner-permuted nibble per (b, rr), stored in lane = b*16 + rr
     lev_t = lev_u8.to(torch.int64).reshape(e, blocks, atoms, 16, kt, 4)
     partner = lev_t[..., list(_PARTNER)]
-    nib = ((lev_t // 4) * 4 + (partner % 4))  # [E, B, A, 16(rr), KT, 4(b)]
-    nib_lane = nib.permute(0, 1, 4, 2, 5, 3).contiguous().reshape(e, blocks, kt, atoms, 64)
+    nib = (lev_t // 4) * 4 + (partner % 4)  # [E, B, A, 16(rr), KT, 4(b)]
+    nib_lane = (
+        nib.permute(0, 1, 4, 2, 5, 3).contiguous().reshape(e, blocks, kt, atoms, 64)
+    )
 
     sl = torch.zeros_like(nib_lane)
     for j in range(4):
@@ -214,30 +222,78 @@ def iq2r_v5_pack_matrix(
     # 4. Assemble tile bytes
     if gate:
         # [E, B, KT, 64, 4] uint32 for first (a0, a1) and second (a2, a3), [E, B, KT, 64, 4] uint16 for hi
-        first = torch.stack(
-            (idx_lo[:, :, :, 0], signs_lev[:, :, :, 0], idx_lo[:, :, :, 1], signs_lev[:, :, :, 1]),
-            dim=-1,
-        ).contiguous().view(torch.uint8).reshape(e, blocks, kt, 1024)
-        second = torch.stack(
-            (idx_lo[:, :, :, 2], signs_lev[:, :, :, 2], idx_lo[:, :, :, 3], signs_lev[:, :, :, 3]),
-            dim=-1,
-        ).contiguous().view(torch.uint8).reshape(e, blocks, kt, 1024)
-        hi = idx_hi.permute(0, 1, 2, 4, 3).contiguous().view(torch.uint8).reshape(e, blocks, kt, 512)
+        first = (
+            torch.stack(
+                (
+                    idx_lo[:, :, :, 0],
+                    signs_lev[:, :, :, 0],
+                    idx_lo[:, :, :, 1],
+                    signs_lev[:, :, :, 1],
+                ),
+                dim=-1,
+            )
+            .contiguous()
+            .view(torch.uint8)
+            .reshape(e, blocks, kt, 1024)
+        )
+        second = (
+            torch.stack(
+                (
+                    idx_lo[:, :, :, 2],
+                    signs_lev[:, :, :, 2],
+                    idx_lo[:, :, :, 3],
+                    signs_lev[:, :, :, 3],
+                ),
+                dim=-1,
+            )
+            .contiguous()
+            .view(torch.uint8)
+            .reshape(e, blocks, kt, 1024)
+        )
+        hi = (
+            idx_hi.permute(0, 1, 2, 4, 3)
+            .contiguous()
+            .view(torch.uint8)
+            .reshape(e, blocks, kt, 512)
+        )
         packed_data = torch.cat((first, second, hi), dim=-1).reshape(e, -1).contiguous()
     else:
-        first = torch.stack(
-            (idx_lo[:, :, :, 0], signs_lev[:, :, :, 0], idx_lo[:, :, :, 1], signs_lev[:, :, :, 1]),
-            dim=-1,
-        ).contiguous().view(torch.uint8).reshape(e, blocks, kt, 1024)
+        first = (
+            torch.stack(
+                (
+                    idx_lo[:, :, :, 0],
+                    signs_lev[:, :, :, 0],
+                    idx_lo[:, :, :, 1],
+                    signs_lev[:, :, :, 1],
+                ),
+                dim=-1,
+            )
+            .contiguous()
+            .view(torch.uint8)
+            .reshape(e, blocks, kt, 1024)
+        )
         hi01 = (
-            idx_hi[:, :, :, 0].to(torch.int64) | (idx_hi[:, :, :, 1].to(torch.int64) << 16)
+            idx_hi[:, :, :, 0].to(torch.int64)
+            | (idx_hi[:, :, :, 1].to(torch.int64) << 16)
         ).to(torch.uint32)
-        second = torch.stack(
-            (idx_lo[:, :, :, 2], signs_lev[:, :, :, 2], hi01),
-            dim=-1,
-        ).contiguous().view(torch.uint8).reshape(e, blocks, kt, 768)
-        hi2 = idx_hi[:, :, :, 2].contiguous().view(torch.uint8).reshape(e, blocks, kt, 128)
-        packed_data = torch.cat((first, second, hi2), dim=-1).reshape(e, -1).contiguous()
+        second = (
+            torch.stack(
+                (idx_lo[:, :, :, 2], signs_lev[:, :, :, 2], hi01),
+                dim=-1,
+            )
+            .contiguous()
+            .view(torch.uint8)
+            .reshape(e, blocks, kt, 768)
+        )
+        hi2 = (
+            idx_hi[:, :, :, 2]
+            .contiguous()
+            .view(torch.uint8)
+            .reshape(e, blocks, kt, 128)
+        )
+        packed_data = (
+            torch.cat((first, second, hi2), dim=-1).reshape(e, -1).contiguous()
+        )
 
     # 5. Auxiliary: copies (1024B) + packed d + gains (8B)
     copies = iq2r_v5_codebook_copies(book_u8).reshape(e, IQ2R_V5_CODEBOOK_BYTES)
@@ -266,16 +322,42 @@ def iq2r_v5_unpack_matrix(
     tile_bytes = IQ2R_V5_QUAD_TILE_BYTES if gate else IQ2R_V5_TRIPLET_TILE_BYTES
 
     tiles = packed_data.reshape(e, blocks, kt, tile_bytes)
-    first = tiles[..., :1024].reshape(e, blocks, kt, 64, 16).contiguous().view(torch.uint32)
+    first = (
+        tiles[..., :1024].reshape(e, blocks, kt, 64, 16).contiguous().view(torch.uint32)
+    )
     if gate:
-        second = tiles[..., 1024:2048].reshape(e, blocks, kt, 64, 16).contiguous().view(torch.uint32)
-        hi_u16 = tiles[..., 2048:2560].reshape(e, blocks, kt, 64, 8).contiguous().view(torch.uint16)
-        idx_lo = torch.stack((first[..., 0], first[..., 2], second[..., 0], second[..., 2]), dim=3)
-        signs_lev = torch.stack((first[..., 1], first[..., 3], second[..., 1], second[..., 3]), dim=3)
+        second = (
+            tiles[..., 1024:2048]
+            .reshape(e, blocks, kt, 64, 16)
+            .contiguous()
+            .view(torch.uint32)
+        )
+        hi_u16 = (
+            tiles[..., 2048:2560]
+            .reshape(e, blocks, kt, 64, 8)
+            .contiguous()
+            .view(torch.uint16)
+        )
+        idx_lo = torch.stack(
+            (first[..., 0], first[..., 2], second[..., 0], second[..., 2]), dim=3
+        )
+        signs_lev = torch.stack(
+            (first[..., 1], first[..., 3], second[..., 1], second[..., 3]), dim=3
+        )
         idx_hi = hi_u16.permute(0, 1, 2, 4, 3).contiguous()
     else:
-        second = tiles[..., 1024:1792].reshape(e, blocks, kt, 64, 12).contiguous().view(torch.uint32)
-        hi2_u16 = tiles[..., 1792:1920].reshape(e, blocks, kt, 64, 2).contiguous().view(torch.uint16)[..., 0]
+        second = (
+            tiles[..., 1024:1792]
+            .reshape(e, blocks, kt, 64, 12)
+            .contiguous()
+            .view(torch.uint32)
+        )
+        hi2_u16 = (
+            tiles[..., 1792:1920]
+            .reshape(e, blocks, kt, 64, 2)
+            .contiguous()
+            .view(torch.uint16)[..., 0]
+        )
         idx_lo = torch.stack((first[..., 0], first[..., 2], second[..., 0]), dim=3)
         signs_lev = torch.stack((first[..., 1], first[..., 3], second[..., 1]), dim=3)
         sec2 = second[..., 2].to(torch.int64)
@@ -297,7 +379,9 @@ def iq2r_v5_unpack_matrix(
             (hi64 >> 10) & 63,
         ),
         dim=-1,
-    ).to(torch.uint8)  # [E, B, KT, A, 64, 8]
+    ).to(
+        torch.uint8
+    )  # [E, B, KT, A, 64, 8]
     idx_8 = _lane_reorder_lane_to_8vec(idx_lane.unflatten(-1, (4, 2)))
     idx_u8 = idx_8.reshape(e, n, k // 4).contiguous()
 
@@ -324,10 +408,14 @@ def iq2r_v5_unpack_matrix(
     nib = nib_lane.permute(0, 1, 3, 5, 2, 4).contiguous()  # [E, B, A, 16, KT, 4]
     exp_part = nib // 4
     cls_part = (nib % 4)[..., list(_PARTNER)]  # _PARTNER is self-inverse!
-    lev_u8 = (exp_part * 4 + cls_part).to(torch.uint8).reshape(e, n, k // 32).contiguous()
+    lev_u8 = (
+        (exp_part * 4 + cls_part).to(torch.uint8).reshape(e, n, k // 32).contiguous()
+    )
 
     copies_u8 = packed_aux[:, :IQ2R_V5_CODEBOOK_BYTES].reshape(e, 4, 64, 4).contiguous()
-    d_packed = packed_aux[:, IQ2R_V5_CODEBOOK_BYTES:-8].reshape(e, blocks, k // 256, 16, 4)
+    d_packed = packed_aux[:, IQ2R_V5_CODEBOOK_BYTES:-8].reshape(
+        e, blocks, k // 256, 16, 4
+    )
     d_u8 = _unpack_d(d_packed, atoms)
     gains_f32 = packed_aux[:, -8:].contiguous().view(torch.float32).reshape(e, 2)
     return copies_u8, idx_u8, sgn_u8, lev_u8, d_u8, gains_f32
@@ -373,7 +461,12 @@ def iq2r_v5_materialize(
 
 
 def iq2r_v5_slice_gate(
-    data: Tensor, aux: Tensor, rank: int, tp_size: int, full_n: int = 4096, k: int = 6144
+    data: Tensor,
+    aux: Tensor,
+    rank: int,
+    tp_size: int,
+    full_n: int = 4096,
+    k: int = 6144,
 ) -> tuple[Tensor, Tensor]:
     """TP-slice packed v5 gate_up along N (commutes with packing)."""
     e = data.shape[0]
@@ -381,15 +474,28 @@ def iq2r_v5_slice_gate(
     q_per_rank = quads // tp_size
     q0, q1 = rank * q_per_rank, (rank + 1) * q_per_rank
     kt = k // 128
-    d_shard = data.reshape(e, quads, kt * IQ2R_V5_QUAD_TILE_BYTES)[:, q0:q1].reshape(e, -1).contiguous()
+    d_shard = (
+        data.reshape(e, quads, kt * IQ2R_V5_QUAD_TILE_BYTES)[:, q0:q1]
+        .reshape(e, -1)
+        .contiguous()
+    )
     copies = aux[:, :IQ2R_V5_CODEBOOK_BYTES]
-    d_tab = aux[:, IQ2R_V5_CODEBOOK_BYTES:-8].reshape(e, quads, (k // 256) * 64)[:, q0:q1].reshape(e, -1)
+    d_tab = (
+        aux[:, IQ2R_V5_CODEBOOK_BYTES:-8]
+        .reshape(e, quads, (k // 256) * 64)[:, q0:q1]
+        .reshape(e, -1)
+    )
     gains = aux[:, -8:]
     return d_shard, torch.cat((copies, d_tab, gains), dim=1).contiguous()
 
 
 def iq2r_v5_slice_down(
-    data: Tensor, aux: Tensor, rank: int, tp_size: int, n: int = 6144, full_k: int = 2048
+    data: Tensor,
+    aux: Tensor,
+    rank: int,
+    tp_size: int,
+    n: int = 6144,
+    full_k: int = 2048,
 ) -> tuple[Tensor, Tensor]:
     """TP-slice packed v5 down along K (commutes with packing)."""
     e = data.shape[0]
@@ -406,6 +512,10 @@ def iq2r_v5_slice_down(
     c_per_rank = cols // tp_size
     c0, c1 = rank * c_per_rank, (rank + 1) * c_per_rank
     copies = aux[:, :IQ2R_V5_CODEBOOK_BYTES]
-    d_tab = aux[:, IQ2R_V5_CODEBOOK_BYTES:-8].reshape(e, triplets, cols, 64)[:, :, c0:c1].reshape(e, -1)
+    d_tab = (
+        aux[:, IQ2R_V5_CODEBOOK_BYTES:-8]
+        .reshape(e, triplets, cols, 64)[:, :, c0:c1]
+        .reshape(e, -1)
+    )
     gains = aux[:, -8:]
     return d_shard, torch.cat((copies, d_tab, gains), dim=1).contiguous()

@@ -184,7 +184,12 @@ def iq2r_slice_input_data(
     _require_int("start", start)
     _require_int("length", length, positive=True)
     align = IQ2R_TILE_K * metadata.slab_k_tiles
-    if start < 0 or start % align or length % align or start + length > metadata.logical_k:
+    if (
+        start < 0
+        or start % align
+        or length % align
+        or start + length > metadata.logical_k
+    ):
         raise ValueError(
             f"IQ2R input slice must be in range and aligned to {align} columns"
         )

@@ -37,12 +37,23 @@ def _synthetic_v5_inputs(e: int, n: int, k: int, dev: str, seed: int = 0):
     from aiter.quantization.iq2r.glm5.split4d import decode_bit7
 
     gen = torch.Generator(device="cpu").manual_seed(seed)
-    book = (torch.rand((e, 64, 4), generator=gen) * 4.0 + 0.1).to(torch.float8_e4m3fn).view(torch.uint8).to(dev)
+    book = (
+        (torch.rand((e, 64, 4), generator=gen) * 4.0 + 0.1)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+        .to(dev)
+    )
     idx = torch.randint(0, 64, (e, n, k // 4), generator=gen, dtype=torch.uint8).to(dev)
-    sgn7 = torch.randint(0, 128, (e, n, k // 8), generator=gen, dtype=torch.uint8).to(dev)
+    sgn7 = torch.randint(0, 128, (e, n, k // 8), generator=gen, dtype=torch.uint8).to(
+        dev
+    )
     sgn = decode_bit7(sgn7)
-    lev = torch.randint(0, 16, (e, n, k // 32), generator=gen, dtype=torch.uint8).to(dev)
-    d = torch.randint(120, 132, (e, n, k // 256), generator=gen, dtype=torch.uint8).to(dev)
+    lev = torch.randint(0, 16, (e, n, k // 32), generator=gen, dtype=torch.uint8).to(
+        dev
+    )
+    d = torch.randint(120, 132, (e, n, k // 256), generator=gen, dtype=torch.uint8).to(
+        dev
+    )
     g = (torch.rand((e, 2), generator=gen) * 0.2 + 0.9).to(torch.float32).to(dev)
     return book, idx, sgn, lev, d, g
 
@@ -57,7 +68,9 @@ def test_v5_sizes_and_bpw():
     bpw = total_per_expert * 8 / params_per_expert
     assert abs(bpw - 2.5352) < 0.002, f"unexpected bpw={bpw}"
     total_model_gb = total_per_expert * 256 * 75 / 1e9
-    assert 228.0 < total_model_gb < 231.0, f"unexpected model size={total_model_gb:.2f} GB"
+    assert (
+        228.0 < total_model_gb < 231.0
+    ), f"unexpected model size={total_model_gb:.2f} GB"
 
 
 def test_v5_parity_rejection():
@@ -78,11 +91,18 @@ def test_v5_synthetic_roundtrip_and_materialize(gate, n, k):
     """Unconditional pack/unpack and bit-exact materialize check on synthetic parity-valid tensors."""
     ref_materialize = _load_ref_materialize()
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    book, idx, sgn, lev, d, g = _synthetic_v5_inputs(2, n, k, dev, seed=7 if gate else 11)
+    book, idx, sgn, lev, d, g = _synthetic_v5_inputs(
+        2, n, k, dev, seed=7 if gate else 11
+    )
     p_data, p_aux = iq2r_v5_pack_matrix(book, idx, sgn, lev, d, g, gate=gate)
-    assert p_data.shape == (2, iq2r_v5_gate_bytes(n, k) if gate else iq2r_v5_down_bytes(n, k))
+    assert p_data.shape == (
+        2,
+        iq2r_v5_gate_bytes(n, k) if gate else iq2r_v5_down_bytes(n, k),
+    )
     assert p_aux.shape == (2, iq2r_v5_aux_bytes(n, k, gate=gate))
-    _, u_idx, u_sgn, u_lev, u_d, u_g = iq2r_v5_unpack_matrix(p_data, p_aux, n, k, gate=gate)
+    _, u_idx, u_sgn, u_lev, u_d, u_g = iq2r_v5_unpack_matrix(
+        p_data, p_aux, n, k, gate=gate
+    )
     assert torch.equal(u_idx, idx)
     assert torch.equal(u_sgn, sgn)
     assert torch.equal(u_lev, lev)
@@ -90,7 +110,9 @@ def test_v5_synthetic_roundtrip_and_materialize(gate, n, k):
     assert torch.equal(u_g, g)
     got = iq2r_v5_materialize(p_data, p_aux, n, k, gate=gate)
     for i in range(2):
-        ref = ref_materialize(book[i], idx[i], sgn[i], lev[i], d[i], g[i], interleaved=gate)
+        ref = ref_materialize(
+            book[i], idx[i], sgn[i], lev[i], d[i], g[i], interleaved=gate
+        )
         assert torch.equal(got[i], ref)
 
 
@@ -103,7 +125,9 @@ def test_v5_synthetic_tp_slicing_commutes(tp):
     full_data, full_aux = iq2r_v5_pack_matrix(book, idx, sgn, lev, d, g, gate=True)
     n_shard = 512 // tp
     for r in range(tp):
-        s_data, s_aux = iq2r_v5_slice_gate(full_data, full_aux, r, tp, full_n=512, k=512)
+        s_data, s_aux = iq2r_v5_slice_gate(
+            full_data, full_aux, r, tp, full_n=512, k=512
+        )
         r0, r1 = r * n_shard, (r + 1) * n_shard
         p_data, p_aux = iq2r_v5_pack_matrix(
             book, idx[:, r0:r1], sgn[:, r0:r1], lev[:, r0:r1], d[:, r0:r1], g, gate=True
@@ -116,7 +140,9 @@ def test_v5_synthetic_tp_slicing_commutes(tp):
     full_data, full_aux = iq2r_v5_pack_matrix(book, idx, sgn, lev, d, g, gate=False)
     k_shard = 2048 // tp
     for r in range(tp):
-        s_data, s_aux = iq2r_v5_slice_down(full_data, full_aux, r, tp, n=192, full_k=2048)
+        s_data, s_aux = iq2r_v5_slice_down(
+            full_data, full_aux, r, tp, n=192, full_k=2048
+        )
         c0, c1 = r * k_shard, (r + 1) * k_shard
         p_data, p_aux = iq2r_v5_pack_matrix(
             book,
@@ -131,7 +157,10 @@ def test_v5_synthetic_tp_slicing_commutes(tp):
         assert torch.equal(s_aux, p_aux)
 
 
-@pytest.mark.skipif(not (S4_DIR and os.path.isdir(S4_DIR)), reason="IQ2R_V5_ENCODE_DIR not set or absent")
+@pytest.mark.skipif(
+    not (S4_DIR and os.path.isdir(S4_DIR)),
+    reason="IQ2R_V5_ENCODE_DIR not set or absent",
+)
 def test_v5_bit_exact_all_75_layers():
     """Verify bit-exact decode vs materialize_split4d on sampled experts of all 75 layers."""
     ref_materialize = _load_ref_materialize()
@@ -141,7 +170,10 @@ def test_v5_bit_exact_all_75_layers():
         # Sample 2 experts per layer (different experts across layers)
         exps = [layer % 256, (layer * 37 + 13) % 256]
         with safe_open(path, framework="pt", device="cpu") as f:
-            for prefix, gate, n, k in [("gu", True, 4096, 6144), ("dn", False, 6144, 2048)]:
+            for prefix, gate, n, k in [
+                ("gu", True, 4096, 6144),
+                ("dn", False, 6144, 2048),
+            ]:
                 book = f.get_tensor(f"{prefix}_book")[exps].to(dev)
                 idx = f.get_tensor(f"{prefix}_idx")[exps].to(dev)
                 sgn = f.get_tensor(f"{prefix}_sgn")[exps].to(dev)
@@ -149,12 +181,19 @@ def test_v5_bit_exact_all_75_layers():
                 d = f.get_tensor(f"{prefix}_d")[exps].to(dev)
                 g = f.get_tensor(f"{prefix}_g")[exps].to(dev)
 
-                p_data, p_aux = iq2r_v5_pack_matrix(book, idx, sgn, lev, d, g, gate=gate)
-                assert p_data.shape == (len(exps), iq2r_v5_gate_bytes(n, k) if gate else iq2r_v5_down_bytes(n, k))
+                p_data, p_aux = iq2r_v5_pack_matrix(
+                    book, idx, sgn, lev, d, g, gate=gate
+                )
+                assert p_data.shape == (
+                    len(exps),
+                    iq2r_v5_gate_bytes(n, k) if gate else iq2r_v5_down_bytes(n, k),
+                )
                 assert p_aux.shape == (len(exps), iq2r_v5_aux_bytes(n, k, gate=gate))
 
                 # Unpack round-trip
-                _, u_idx, u_sgn, u_lev, u_d, u_g = iq2r_v5_unpack_matrix(p_data, p_aux, n, k, gate=gate)
+                _, u_idx, u_sgn, u_lev, u_d, u_g = iq2r_v5_unpack_matrix(
+                    p_data, p_aux, n, k, gate=gate
+                )
                 assert torch.equal(u_idx, idx)
                 assert torch.equal(u_sgn, sgn)
                 assert torch.equal(u_lev, lev)
@@ -164,11 +203,18 @@ def test_v5_bit_exact_all_75_layers():
                 # Bit-exact materialize vs reference
                 got = iq2r_v5_materialize(p_data, p_aux, n, k, gate=gate)
                 for i in range(len(exps)):
-                    ref = ref_materialize(book[i], idx[i], sgn[i], lev[i], d[i], g[i], interleaved=gate)
-                    assert torch.equal(got[i], ref), f"mismatch on L{layer} {prefix} exp {exps[i]}"
+                    ref = ref_materialize(
+                        book[i], idx[i], sgn[i], lev[i], d[i], g[i], interleaved=gate
+                    )
+                    assert torch.equal(
+                        got[i], ref
+                    ), f"mismatch on L{layer} {prefix} exp {exps[i]}"
 
 
-@pytest.mark.skipif(not (S4_DIR and os.path.isdir(S4_DIR)), reason="IQ2R_V5_ENCODE_DIR not set or absent")
+@pytest.mark.skipif(
+    not (S4_DIR and os.path.isdir(S4_DIR)),
+    reason="IQ2R_V5_ENCODE_DIR not set or absent",
+)
 @pytest.mark.parametrize("tp", [4, 8])
 def test_v5_tp_slicing_commutes(tp):
     """Verify slice(pack(full)) == pack(slice(full)) for TP4 and TP8."""
@@ -189,7 +235,13 @@ def test_v5_tp_slicing_commutes(tp):
             s_data, s_aux = iq2r_v5_slice_gate(full_data, full_aux, r, tp)
             r0, r1 = r * n_shard, (r + 1) * n_shard
             p_data, p_aux = iq2r_v5_pack_matrix(
-                book, idx[:, r0:r1], sgn[:, r0:r1], lev[:, r0:r1], d[:, r0:r1], g, gate=True
+                book,
+                idx[:, r0:r1],
+                sgn[:, r0:r1],
+                lev[:, r0:r1],
+                d[:, r0:r1],
+                g,
+                gate=True,
             )
             assert torch.equal(s_data, p_data)
             assert torch.equal(s_aux, p_aux)

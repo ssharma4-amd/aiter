@@ -694,7 +694,6 @@ def add_rmsnorm_permuted_fp8(
     norm optionally receives the BF16 RMSNorm output; pass an empty tensor to
     skip that store.
     """
-    ...
 
 
 @compile_ops("module_rmsnorm_quant", develop=True)
@@ -717,7 +716,6 @@ def add_rmsnorm_permuted(
     residual_out = input + residual_in and out = RMSNorm(residual_out) * weight
     are written in logical row order.
     """
-    ...
 
 
 @compile_ops("module_rmsnorm_quant", develop=True)
