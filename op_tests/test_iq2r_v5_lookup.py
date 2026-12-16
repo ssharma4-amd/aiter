@@ -38,7 +38,7 @@ def test_lookup_expert_stride_and_kernels(intermediate):
 
     original = data(iq2r_v5_gate_bytes(2 * intermediate))
     gate = iq2r_v5_gate_lookup(original)
-    assert gate.shape == (256, intermediate // 32, 48, 640) and gate.dtype == torch.int32
+    assert gate.shape == (256, intermediate // 32, 24, 1280) and gate.dtype == torch.int32
     assert gate.nbytes == original.nbytes and gate.data_ptr() != original.data_ptr()
     weights = (
         aux(2 * intermediate, 6144, True),

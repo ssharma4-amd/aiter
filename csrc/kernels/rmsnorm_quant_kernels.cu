@@ -21,7 +21,7 @@ namespace aiter {
 // MXFP8 ASM GEMM A-scale layout (shuffle_mxfp8fp4_scale bytes),
 //     scale[(row / 32) * n + (g / 4) * 128 + (row % 32) * 4 + g % 4],
 // and the grid is padded to a multiple of 32 rows whose blocks only write the pad scales (0x7F).
-template <typename DTYPE_I, typename DTYPE_O, int BlockSize, int thread_data_size, bool ADD_RESIDUAL=true, bool FUSE_QUANT=true, bool interleave = false, int num_row = 1, bool scale_m32k4 = false, bool Permuted = false>
+template <typename DTYPE_I, typename DTYPE_O, int BlockSize, int thread_data_size, bool ADD_RESIDUAL=true, bool FUSE_QUANT=true, bool interleave = false, int num_row = 1, bool scale_m32k4 = false, bool Permuted = false, int SlabBits = 15>
 __global__ void add_rmsnorm_quant_kernel(
     DTYPE_O* out,
     DTYPE_I* residual_out,
@@ -40,7 +40,8 @@ __global__ void add_rmsnorm_quant_kernel(
     int group_size,
     bool shuffle_scale=false,
     bool emit_e8m0_scale=false,
-    const int* __restrict__ order=nullptr)
+    const int* __restrict__ order=nullptr,
+    DTYPE_I* __restrict__ norm_out=nullptr)
     {
         static constexpr int32_t load_chunk_bytes = sizeof(DTYPE_I) * thread_data_size % 16 == 0 ? 16 : 8;
         static_assert(thread_data_size * sizeof(DTYPE_I) % load_chunk_bytes == 0, "thread_data_size * sizeof(DTYPE_I) must be a multiple of load_chunk_bytes");
@@ -92,16 +93,16 @@ __global__ void add_rmsnorm_quant_kernel(
         if constexpr(Permuted)
         {
             // Each interleaved wave reads 512 BF16 elements. A single wave
-            // cannot cross a 64 KiB boundary. Keep the original reduction.
+            // cannot cross a 1 KiB or 64 KiB boundary. Keep the original reduction.
             static_assert(interleave && thread_data_size == 24 && num_row == 1);
             auto src = opus::make_gmem<DTYPE_I>(input, m * 6144 * sizeof(DTYPE_I));
             #pragma unroll
             for(int v = 0; v < 3; ++v)
             {
                 const int pos = int(idx) * 6144 + row_offset + v * 512;
-                const unsigned slab = order[__builtin_amdgcn_readfirstlane(pos >> 15)];
-                const int mapped = slab < static_cast<unsigned>(m * 3 / 16)
-                    ? int(slab) * 32768 + (pos & 32767) : m * 6144;
+                const unsigned slab = order[__builtin_amdgcn_readfirstlane(pos >> SlabBits)];
+                const int mapped = slab < static_cast<unsigned>((m * 6144) >> SlabBits)
+                    ? (int(slab) << SlabBits) + (pos & ((1 << SlabBits) - 1)) : m * 6144;
                 reinterpret_cast<opus::vector_t<DTYPE_I, 8>*>(&thread_data_ix2[0])[v] =
                     load<8>(src, mapped, 0, opus::number<load_aux>{});
             }
@@ -240,7 +241,23 @@ __global__ void add_rmsnorm_quant_kernel(
 
             if constexpr(FUSE_QUANT)
             {
-                float thread_max = aiter::kAmaxFloor;
+                if constexpr(Permuted)
+                {
+                    // The non-overlapped path quantizes a BF16 tensor. Keep
+                    // that rounding even when the indexer needs no BF16 copy.
+                    if(norm_out != nullptr)
+                    {
+                        auto nbuf = opus::make_gmem<DTYPE_I>(norm_out + idx * n, n * sizeof(DTYPE_I));
+                        store_vector<DTYPE_I, float, thread_data_size, RT, interleave,
+                                     interleave_size, num_load_inst, DTYPE_I>(
+                            nbuf, thread_data_float, row_offset);
+                    }
+#pragma unroll
+                    for(int i = 0; i < thread_data_size; ++i)
+                        thread_data_float[i] = static_cast<float>(opus::cast<DTYPE_I>(thread_data_float[i]));
+                }
+                // data_to_per_row_scale in quant_kernels.cu starts at zero.
+                float thread_max = Permuted ? 0.0f : aiter::kAmaxFloor;
                 if constexpr(thread_data_size % 2 == 0)
                 {
                     for(int i = 0; i < thread_data_size; i += 2)
@@ -682,20 +699,17 @@ __global__ void add_rmsnorm_quant_kernel(
         AITER_CHECK(false, __func__, " not support n: ", n); \
     }
 
-    void add_rmsnorm_permuted(aiter_tensor_t& out,
-                               aiter_tensor_t& input,
-                               aiter_tensor_t& residual_in,
-                               aiter_tensor_t& residual_out,
-                               aiter_tensor_t& weight,
-                               aiter_tensor_t& order,
-                               double epsilon)
+    static int check_permuted_norm(aiter_tensor_t& input,
+                                   aiter_tensor_t& residual_in,
+                                   aiter_tensor_t& residual_out,
+                                   aiter_tensor_t& weight,
+                                   aiter_tensor_t& order, bool allow_small = false)
     {
-        using T = opus::bf16_t;
         AITER_CHECK(input.dim() == 2 && input.size(1) == 6144 &&
                     input.size(0) > 0 && input.size(0) <= 16384 && input.size(0) % 16 == 0,
                     "permuted RMSNorm requires 16-aligned rows and width 6144");
         const int rows = static_cast<int>(input.size(0));
-        for(auto* t : {&input, &residual_in, &residual_out, &out})
+        for(auto* t : {&input, &residual_in, &residual_out})
         {
             AITER_CHECK(t->device_id == input.device_id && t->dtype() == AITER_DTYPE_bf16 &&
                         t->dim() == 2 && t->size(0) == rows && t->size(1) == 6144 &&
@@ -706,15 +720,88 @@ __global__ void add_rmsnorm_quant_kernel(
                     weight.dim() == 1 && weight.size(0) == 6144 && weight.stride(0) == 1,
                     "expected a contiguous BF16 norm weight of length 6144");
         AITER_CHECK(order.device_id == input.device_id && order.dtype() == AITER_DTYPE_i32 &&
-                    order.dim() == 1 && order.size(0) == rows * 3 / 16 && order.stride(0) == 1,
+                    order.dim() == 1 && (order.size(0) == rows * 3 / 16 ||
+                    (allow_small && order.size(0) == rows * 12)) && order.stride(0) == 1,
                     "expected a contiguous int32 index per 64 KiB slab");
+        return rows;
+    }
+
+    static void check_permuted_output(aiter_tensor_t& out, aiter_tensor_t& input)
+    {
+        AITER_CHECK(out.device_id == input.device_id && out.dtype() == AITER_DTYPE_bf16 &&
+                    out.dim() == 2 && out.size(0) == input.size(0) && out.size(1) == 6144 &&
+                    out.is_contiguous(), "expected contiguous BF16 norm output matching input");
+    }
+
+    void add_rmsnorm_permuted(aiter_tensor_t& out,
+                               aiter_tensor_t& input,
+                               aiter_tensor_t& residual_in,
+                               aiter_tensor_t& residual_out,
+                               aiter_tensor_t& weight,
+                               aiter_tensor_t& order,
+                               double epsilon)
+    {
+        using T = opus::bf16_t;
+        aiter_detail::AiterThrowGuard throw_guard;
+        const int rows = check_permuted_norm(input, residual_in, residual_out, weight, order, true);
+        check_permuted_output(out, input);
         const HipDeviceGuard guard(input.device_id);
-        add_rmsnorm_quant_kernel<T, T, 256, 24, true, false, true, 1, false, true>
-            <<<rows, 256, 0, aiter::getCurrentHIPStream()>>>(
-                static_cast<T*>(out.data_ptr()), static_cast<T*>(residual_out.data_ptr()), nullptr,
-                static_cast<T*>(input.data_ptr()), static_cast<T*>(residual_in.data_ptr()),
-                static_cast<T*>(weight.data_ptr()), epsilon, false, rows, 6144, 6144, 6144, 6144,
-                6144, 0, false, false, static_cast<const int*>(order.data_ptr()));
+        if(order.size(0) == rows * 12)
+            add_rmsnorm_quant_kernel<T, T, 256, 24, true, false, true, 1, false, true, 9>
+                <<<rows, 256, 0, aiter::getCurrentHIPStream()>>>(
+                    static_cast<T*>(out.data_ptr()), static_cast<T*>(residual_out.data_ptr()), nullptr,
+                    static_cast<T*>(input.data_ptr()), static_cast<T*>(residual_in.data_ptr()),
+                    static_cast<T*>(weight.data_ptr()), epsilon, false, rows, 6144, 6144, 6144, 6144,
+                    6144, 0, false, false, static_cast<const int*>(order.data_ptr()));
+        else
+            add_rmsnorm_quant_kernel<T, T, 256, 24, true, false, true, 1, false, true>
+                <<<rows, 256, 0, aiter::getCurrentHIPStream()>>>(
+                    static_cast<T*>(out.data_ptr()), static_cast<T*>(residual_out.data_ptr()), nullptr,
+                    static_cast<T*>(input.data_ptr()), static_cast<T*>(residual_in.data_ptr()),
+                    static_cast<T*>(weight.data_ptr()), epsilon, false, rows, 6144, 6144, 6144, 6144,
+                    6144, 0, false, false, static_cast<const int*>(order.data_ptr()));
+    }
+
+    void add_rmsnorm_permuted_fp8(aiter_tensor_t& q,
+                                   aiter_tensor_t& scale,
+                                   aiter_tensor_t& norm,
+                                   aiter_tensor_t& input,
+                                   aiter_tensor_t& residual_in,
+                                   aiter_tensor_t& residual_out,
+                                   aiter_tensor_t& weight,
+                                   aiter_tensor_t& order,
+                                   double epsilon)
+    {
+        aiter_detail::AiterThrowGuard throw_guard;
+        using T = opus::bf16_t;
+        using Q = opus::fp8_t;
+        const int rows = check_permuted_norm(input, residual_in, residual_out, weight, order, true);
+        if(norm.numel() != 0)
+            check_permuted_output(norm, input);
+        AITER_CHECK(q.device_id == input.device_id && q.dtype() == AITER_DTYPE_fp8 &&
+                    q.dim() == 2 && q.size(0) == rows && q.size(1) == 6144 && q.is_contiguous(),
+                    "expected contiguous FP8 output matching input");
+        AITER_CHECK(scale.device_id == input.device_id && scale.dtype() == AITER_DTYPE_fp32 &&
+                    scale.numel() == rows && scale.is_contiguous(), "expected one FP32 scale per row");
+        const HipDeviceGuard guard(input.device_id);
+        if(order.size(0) == rows * 12)
+            add_rmsnorm_quant_kernel<T, Q, 256, 24, true, true, true, 1, false, true, 9>
+                <<<rows, 256, 0, aiter::getCurrentHIPStream()>>>(
+                    static_cast<Q*>(q.data_ptr()), static_cast<T*>(residual_out.data_ptr()),
+                    static_cast<float*>(scale.data_ptr()), static_cast<T*>(input.data_ptr()),
+                    static_cast<T*>(residual_in.data_ptr()), static_cast<T*>(weight.data_ptr()),
+                    epsilon, false, rows, 6144, 6144, 6144, 6144, 6144, 0, false, false,
+                    static_cast<const int*>(order.data_ptr()),
+                    norm.numel() == 0 ? nullptr : static_cast<T*>(norm.data_ptr()));
+        else
+            add_rmsnorm_quant_kernel<T, Q, 256, 24, true, true, true, 1, false, true>
+                <<<rows, 256, 0, aiter::getCurrentHIPStream()>>>(
+                    static_cast<Q*>(q.data_ptr()), static_cast<T*>(residual_out.data_ptr()),
+                    static_cast<float*>(scale.data_ptr()), static_cast<T*>(input.data_ptr()),
+                    static_cast<T*>(residual_in.data_ptr()), static_cast<T*>(weight.data_ptr()),
+                    epsilon, false, rows, 6144, 6144, 6144, 6144, 6144, 0, false, false,
+                    static_cast<const int*>(order.data_ptr()),
+                    norm.numel() == 0 ? nullptr : static_cast<T*>(norm.data_ptr()));
     }
 
     void add_rmsnorm(

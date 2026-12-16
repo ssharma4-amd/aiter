@@ -6,6 +6,7 @@
 #include "aiter_opus_plus.h"
 #include "aiter_stream.h"
 #include "iq2r.h"
+#include "custom_all_reduce.cuh"
 #include "mx_quant_utils.h"
 #include "quant_amax_floor.h"
 #include "topk_reg_wave.h"
@@ -203,6 +204,105 @@ __global__ __launch_bounds__(256) void glm53_quant_kernel(
 #if defined(__gfx950__)
     glm53_quant_group(input,output,scales,tokens,stride,
         static_cast<int>(blockIdx.x)*256+static_cast<int>(threadIdx.x));
+#endif
+}
+
+// Pass one builds independent local histograms. Pass two combines the expert
+// scan, 64-row task table and final scatter. No device-wide barrier inside
+// either pass. Quantization groups run in separate workgroups.
+template<int Items, bool First, int Unroll>
+__global__ __launch_bounds__(256) void glm53_prefill_front_kernel(
+    const int32_t* ids, int32_t* gather, int32_t* scatter,
+    int32_t* histogram, int32_t* tasks, int32_t* task_count, int capacity,
+    const opus::bf16_t* input, opus::fp8_t* output, uint8_t* scales,
+    int tokens, int stride, int chunks, int quant_first)
+{
+#if defined(__gfx950__)
+    const int t=threadIdx.x;
+    const int chunk=blockIdx.x;
+    if(chunk>=chunks)
+    {
+        glm53_quant_group(input,output,scales,tokens,stride,
+                          (quant_first+chunk-chunks)*256+t);
+        return;
+    }
+    constexpr int Step=256*Items;
+    __shared__ int bases[257];
+    const int routes=tokens*9;
+    const int first=chunk*Step+t;
+    if constexpr(First)
+    {
+        bases[t]=0;
+        if(!t)bases[256]=0;
+        __syncthreads();
+#pragma unroll
+        for(int j=0;j<Items;++j)
+        {
+            int r=first+256*j;
+            if(r<routes)
+            {
+                const int id=glm53_route_id(ids,r);
+                scatter[r]=atomicAdd(bases+(id>=0?id:256),1);
+            }
+        }
+        __syncthreads();
+        histogram[chunk*512+t]=bases[t];
+        if(!t)histogram[chunk*512+256]=bases[256];
+    }
+    else
+    {
+        __shared__ int waves[4];
+        int count=0,prior=0;
+#pragma unroll Unroll
+        for(int i=0;i<chunks;++i)
+        {
+            const int value=histogram[i*512+t];
+            count+=value;
+            prior+=i<chunk?value:0;
+        }
+        // 18 bits fit all route counts (<=131072). The number of tasks
+        // fits 12 bits (<=2304). Sum both with the same inclusive scan.
+        const int nt=(count+63)/64;
+        int pair=glm53_block_scan(count+(nt<<18),waves);
+        const int start=(pair&0x3ffff)-count;
+        const int task_end=pair>>18;
+        bases[t]=start+prior;
+        if(t==255)
+        {
+            int rejected=0;
+#pragma unroll Unroll
+            for(int i=0;i<chunk;++i)
+                rejected+=histogram[i*512+256];
+            bases[256]=(pair&0x3ffff)+rejected;
+            if(!chunk)task_count[0]=task_end<=capacity?task_end:-1;
+        }
+        __syncthreads();
+        if(!chunk)
+        {
+            for(int i=0;i<nt;++i)
+            {
+                const int idx=task_end-nt+i;
+                if(idx<capacity)
+                {
+                    tasks[idx*3]=start+i*64;
+                    tasks[idx*3+1]=min(64,count-i*64);
+                    tasks[idx*3+2]=t;
+                }
+            }
+        }
+#pragma unroll
+        for(int j=0;j<Items;++j)
+        {
+            const int r=first+j*256;
+            if(r<routes)
+            {
+                const int id=glm53_route_id(ids,r);
+                const int rank=bases[id>=0?id:256]+scatter[r];
+                gather[rank]=r;
+                scatter[r]=id>=0?rank:-1;
+            }
+        }
+    }
 #endif
 }
 
@@ -837,7 +937,8 @@ void iq2r_glm53_prefill_sort_quant_out(const aiter_tensor_t& input,
                                        aiter_tensor_t& task_count,
                                        aiter_tensor_t& output,
                                        aiter_tensor_t& scales,
-                                       aiter_tensor_t& scratch)
+                                       aiter_tensor_t& scratch,
+                                       bool compact)
 {
     iq2r_check_gfx950();
     constexpr int kTaskRows = 64;
@@ -862,6 +963,36 @@ void iq2r_glm53_prefill_sort_quant_out(const aiter_tensor_t& input,
     auto* scatter     = static_cast<int32_t*>(scatter_indices.data_ptr());
     auto* histogram   = static_cast<int32_t*>(scratch.data_ptr());
     const int count   = static_cast<int>(routes);
+    if(compact && tokens >= 512)
+    {
+        const auto launch=[&]<int Items,int Unroll>() {
+            const int blocks=(count+Items*256-1)/(Items*256);
+            const int groups=(tokens*kGlm53Groups+255)/256;
+            const int split=groups/4;
+            for(int pass=0;pass<2;++pass)
+            {
+                const auto kernel=pass==0 ? glm53_prefill_front_kernel<Items,true,1>
+                                           : glm53_prefill_front_kernel<Items,false,Unroll>;
+                const int extra=pass==0?split:groups-split;
+                hipLaunchKernelGGL(kernel,dim3(blocks+extra),dim3(256),0,stream,
+                    ids,gather,scatter,histogram,static_cast<int32_t*>(tasks.data_ptr()),
+                    static_cast<int32_t*>(task_count.data_ptr()),static_cast<int>(tasks.size(0)),
+                    static_cast<const opus::bf16_t*>(input.data_ptr()),
+                    static_cast<opus::fp8_t*>(output.data_ptr()),static_cast<uint8_t*>(scales.data_ptr()),
+                    tokens,static_cast<int>(input.stride(0)),blocks,pass==0?0:split);
+            }
+        };
+        if(tokens <= 1024)
+            launch.operator()<2, 4>();
+        else if(tokens <= 6144)
+            launch.operator()<4, 4>();
+        else if(tokens <= 8192)
+            launch.operator()<4, 16>();
+        else
+            launch.operator()<8, 16>();
+        HIP_CALL_LAUNCH(hipGetLastError());
+        return;
+    }
     hipLaunchKernelGGL(glm53_sort_histogram, dim3(chunks), dim3(256), 0, stream, ids, scatter, histogram, count);
     // One block per bucket: 256 experts and the invalid routes.
     hipLaunchKernelGGL(
@@ -926,6 +1057,118 @@ void iq2r_glm53_route_reduce_out(const aiter_tensor_t& route_output,
                        static_cast<const int32_t*>(scatter_indices.data_ptr()),
                        static_cast<__hip_bfloat16*>(output.data_ptr()),
                        tokens);
+    HIP_CALL_LAUNCH(hipGetLastError());
+}
+
+
+namespace {
+
+// The custom all-reduce path normalizes the unrounded FP32 residual sum.
+// Keep its vector width, row reduction and final multiplication order,
+// reading the two independently reduced 3072-column planes directly.
+using HalfNormBf16 = opus::bf16_t;
+__global__ void __launch_bounds__(512, 1) glm53_norm_halves_kernel(
+    HalfNormBf16* __restrict__ out,
+    HalfNormBf16* __restrict__ residual_out,
+    const HalfNormBf16* __restrict__ input,
+    const HalfNormBf16* __restrict__ residual,
+    const HalfNormBf16* __restrict__ weight,
+    float epsilon,
+    int rows)
+{
+#if defined(__gfx950__)
+    constexpr int Vec = 8, Threads = 512, Width = 6144 / Vec, Half = Width / 2;
+    using Pack  = opus::vector_t<HalfNormBf16, Vec>;
+    using Float = opus::vector_t<float, Vec>;
+    __shared__ float smem[Threads];
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    Float values[2];
+    Pack weights[2];
+    float sum = 0.0f;
+#pragma unroll
+    for(int part = 0; part < 2; ++part)
+    {
+        const int col = part * Threads + tid;
+        if(col < Width)
+        {
+            const int pos = (col / Half * rows + row) * Half + col % Half;
+            const auto x  = reinterpret_cast<const Pack*>(input)[pos];
+            const auto r  = reinterpret_cast<const Pack*>(residual)[row * Width + col];
+            weights[part] = reinterpret_cast<const Pack*>(weight)[col];
+            Float squares;
+#pragma unroll
+            for(int i = 0; i < Vec; ++i)
+            {
+                float v = upcast_s(x[i]) + upcast_s(r[i]);
+                values[part][i] = v;
+                squares[i]      = v * v;
+            }
+            sum += packReduce<AddFunctor, float, Vec>(squares);
+        }
+    }
+    smem[tid] = sum;
+    __syncthreads();
+    smemReduceSum<Threads>(&smem[0]);
+    const float inv = rsqrtf(smem[0] / 6144 + epsilon);
+#pragma unroll
+    for(int part = 0; part < 2; ++part)
+    {
+        const int col = part * Threads + tid;
+        if(col < Width)
+        {
+            Pack r, y;
+#pragma unroll
+            for(int i = 0; i < Vec; ++i)
+            {
+                const float v = values[part][i];
+                r[i] = downcast_s<HalfNormBf16>(v);
+                y[i] = downcast_s<HalfNormBf16>(v * upcast_s(weights[part][i]) * inv);
+            }
+            reinterpret_cast<Pack*>(out)[row * Width + col]          = y;
+            reinterpret_cast<Pack*>(residual_out)[row * Width + col] = r;
+        }
+    }
+#endif
+}
+
+} // namespace
+
+void iq2r_glm53_norm_halves_out(aiter_tensor_t& output,
+                                 aiter_tensor_t& residual_out,
+                                 const aiter_tensor_t& input,
+                                 const aiter_tensor_t& residual,
+                                 const aiter_tensor_t& weight,
+                                 double epsilon)
+{
+    aiter_detail::AiterThrowGuard throw_guard;
+    AITER_CHECK(input.dim() == 2 && input.size(0) > 0 && input.size(0) <= 16384 &&
+                    input.size(1) == 6144 && weight.dim() == 1 && weight.numel() == 6144,
+                "Expected [M, 6144] input and [6144] RMSNorm weight");
+    for(const aiter_tensor_t* t : {&input, &residual, &weight,
+                                   static_cast<const aiter_tensor_t*>(&output),
+                                   static_cast<const aiter_tensor_t*>(&residual_out)})
+    {
+        AITER_CHECK(t->is_gpu() && t->device_id == input.device_id && t->is_contiguous() &&
+                        t->dtype() == AITER_DTYPE_bf16 &&
+                        reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0,
+                    "Expected aligned contiguous BF16 tensors on a single GPU");
+        AITER_CHECK(t == &weight || (t->dim() == 2 && t->size(0) == input.size(0) &&
+                                      t->size(1) == input.size(1)),
+                    "Expected matching inputs and outputs");
+        AITER_CHECK((t == &output || t->data_ptr() != output.data_ptr()) &&
+                        (t == &residual_out || t->data_ptr() != residual_out.data_ptr()),
+                    "Expected distinct RMSNorm outputs");
+    }
+    HipDeviceGuard device_guard(input.device_id);
+    const int rows = static_cast<int>(input.size(0));
+    hipLaunchKernelGGL(glm53_norm_halves_kernel, dim3(rows), dim3(512), 0, getCurrentHIPStream(),
+                       static_cast<HalfNormBf16*>(output.data_ptr()),
+                       static_cast<HalfNormBf16*>(residual_out.data_ptr()),
+                       static_cast<const HalfNormBf16*>(input.data_ptr()),
+                       static_cast<const HalfNormBf16*>(residual.data_ptr()),
+                       static_cast<const HalfNormBf16*>(weight.data_ptr()),
+                       static_cast<float>(epsilon), rows);
     HIP_CALL_LAUNCH(hipGetLastError());
 }
 

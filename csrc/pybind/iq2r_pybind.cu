@@ -59,7 +59,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("task_count"),
           py::arg("output"),
           py::arg("scales"),
-          py::arg("scratch"));
+          py::arg("scratch"),
+          py::arg("compact") = false);
     m.def("iq2r_glm53_route_reduce_out",
           &aiter::iq2r_glm53_route_reduce_out,
           py::arg("route_output"),
@@ -165,5 +166,30 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("chunks"),
           py::arg("shared_add"),
           py::arg("output_order"));
+    m.def("iq2r_glm53_down_reduce_columns_out",
+          &aiter::iq2r_glm53_down_reduce_columns_out,
+          py::arg("activations"),
+          py::arg("scales"),
+          py::arg("data"),
+          py::arg("auxiliary"),
+          py::arg("tasks"),
+          py::arg("task_count"),
+          py::arg("route_output"),
+          py::arg("scatter"),
+          py::arg("route_weights"),
+          py::arg("output"),
+          py::arg("chunks"),
+          py::arg("shared_add"),
+          py::arg("output_order"),
+          py::arg("first_chunk"),
+          py::arg("end_chunk"));
 
+    m.def("iq2r_glm53_norm_halves_out",
+          &aiter::iq2r_glm53_norm_halves_out,
+          py::arg("output"),
+          py::arg("residual_out"),
+          py::arg("input"),
+          py::arg("residual"),
+          py::arg("weight"),
+          py::arg("epsilon"));
 }

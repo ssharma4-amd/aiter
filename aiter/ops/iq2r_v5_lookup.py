@@ -49,6 +49,11 @@ def _lookup_kernel(x, y, gate: tl.constexpr, B: tl.constexpr):
         level_bit = (signs >> (25 + 2 * ((j + 1) % 4))) & 1
         a = (idx & 63) | (se << 6) | (parity << 9)
         b = (idx >> 6) | (so << 6) | (level_bit << 9)
+        if gate:
+            # Change the LDS bank by the low three sign bits. The high
+            # parity bit selects the same permutation in the other half.
+            a = a ^ (se << 3)
+            b = b ^ (so << 3)
         if j == 3:
             # The fourth pair wraps into bits 0 and 1 of each low word.
             even = even | (a >> 8)
@@ -66,7 +71,8 @@ def iq2r_v5_gate_lookup(data: torch.Tensor) -> torch.Tensor:
 
     The checkpoint and auxiliary tensor stay unchanged. The four-dimensional
     int32 result identifies the signed layout at dispatch without a device
-    read. Both layouts contain 80 bits per lane per 16x128 atom.
+    read. K128 tiles are paired to distinguish this permutation from the
+    earlier signed gate layout. Both layouts contain 80 bits per lane per 16x128 atom.
     """
     if data.dtype != torch.uint8 or data.shape not in (
         (256, 16 * 48 * 2560),
@@ -79,7 +85,7 @@ def iq2r_v5_gate_lookup(data: torch.Tensor) -> torch.Tensor:
     block = 256
     with torch.cuda.device(data.device):
         _lookup_kernel[(data.numel() // (10 * block),)](data, out, True, block)
-    return out.view(torch.int32).view(256, -1, 48, 640)
+    return out.view(torch.int32).view(256, -1, 24, 1280)
 
 
 def iq2r_v5_down_lookup(data: torch.Tensor) -> torch.Tensor:
