@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Size-preserving v5 gate layout for the gfx950 signed lookup kernels."""
+"""Size-preserving v5 layouts for the gfx950 signed lookup kernels."""
 
 import torch
 import triton
@@ -7,16 +7,24 @@ import triton.language as tl
 
 
 @triton.jit
-def _gate_lookup_kernel(x, y, B: tl.constexpr):
-    # A program handles one of four atoms in B/64 consecutive K tiles.
+def _lookup_kernel(x, y, gate: tl.constexpr, B: tl.constexpr):
+    # A program handles one atom in B/64 consecutive K tiles.
     group = tl.program_id(0)
-    atom = group % 4
+    atoms: tl.constexpr = 4 if gate else 3
+    atom = group % atoms
     i = tl.arange(0, B)
     lane = i % 64
-    tile = group // 4 * (B // 64) + i // 64
-    base = tile * 2560
-    off = base + (atom // 2) * 1024 + lane * 16 + (atom % 2) * 8
-    end = base + 2048 + lane * 8 + atom * 2
+    tile = group // atoms * (B // 64) + i // 64
+    if gate:
+        base = tile * 2560
+        off = base + (atom // 2) * 1024 + lane * 16 + (atom % 2) * 8
+        end = base + 2048 + lane * 8 + atom * 2
+    else:
+        base = tile * 1920
+        # A triplet stores two atoms in its first 1 KiB. The third
+        # shares a 12-byte record with the first two 16-bit tails.
+        off = base + tl.where(atom < 2, lane * 16 + atom * 8, 1024 + lane * 12)
+        end = base + tl.where(atom < 2, 1024 + lane * 12 + 8 + atom * 2, 1792 + lane * 2)
     xx = x.to(tl.pointer_type(tl.uint32))
     yy = y.to(tl.pointer_type(tl.uint32))
     codes = tl.load(xx + off // 4)
@@ -67,5 +75,18 @@ def iq2r_v5_gate_lookup(data: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(data)
     block = 256
     with torch.cuda.device(data.device):
-        _gate_lookup_kernel[(data.numel() // (10 * block),)](data, out, block)
+        _lookup_kernel[(data.numel() // (10 * block),)](data, out, True, block)
     return out.view(torch.int32).view(256, 16, 48, 640)
+
+
+def iq2r_v5_down_lookup(data: torch.Tensor) -> torch.Tensor:
+    """Reorder a packed TP4 down shard without changing its byte count."""
+    if data.dtype != torch.uint8 or data.shape != (256, 128 * 4 * 1920):
+        raise ValueError("expected packed GLM-5.3 TP4 v5 down bytes")
+    if not data.is_cuda or not data.is_contiguous() or data.data_ptr() % 4:
+        raise ValueError("v5 down must be contiguous and word-aligned on GPU")
+    out = torch.empty_like(data)
+    block = 256
+    with torch.cuda.device(data.device):
+        _lookup_kernel[(data.numel() // (10 * block),)](data, out, False, block)
+    return out.view(torch.int32).view(256, 128, 4, 480)

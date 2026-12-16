@@ -153,9 +153,27 @@ def iq2r_glm53_down_reduce_out(
 ) -> None: ...
 
 
+@compile_ops("module_iq2r_moe", fc_name="iq2r_glm53_down_reduce_add_out", develop=True)
+def iq2r_glm53_down_reduce_add_out(
+    activations: Tensor,
+    scales: Tensor,
+    data: Tensor,
+    auxiliary: Tensor,
+    tasks: Tensor,
+    task_count: Tensor,
+    route_output: Tensor,
+    scatter: Tensor,
+    route_weights: Tensor,
+    output: Tensor,
+    chunks: int,
+    shared_add: Tensor,
+) -> None: ...
+
+
 __all__ = [
     "iq2r_glm53_down_out",
     "iq2r_glm53_down_reduce_out",
+    "iq2r_glm53_down_reduce_add_out",
     "iq2r_glm53_down_route9_out",
     "iq2r_glm53_gate_m1_out",
     "iq2r_glm53_gate_out",

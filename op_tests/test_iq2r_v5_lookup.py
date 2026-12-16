@@ -1,17 +1,21 @@
 # SPDX-License-Identifier: MIT
-"""Check the v5 signed gate against the byte-packed GPU path."""
+"""Check the v5 signed layouts against the byte-packed GPU path."""
 
 import pytest
 import torch
 
 from aiter.iq2r_glm53 import IQ2RGlm53Workspace, iq2r_glm53_moe_out
 from aiter.ops.iq2r_v5 import iq2r_v5_aux_bytes, iq2r_v5_down_bytes, iq2r_v5_gate_bytes
-from aiter.ops.iq2r_v5_lookup import iq2r_v5_gate_lookup
+from aiter.ops.iq2r_v5_lookup import iq2r_v5_gate_lookup, iq2r_v5_down_lookup
 
 
 def test_lookup_rejects_non_tp4():
     with pytest.raises(ValueError, match="TP4"):
         iq2r_v5_gate_lookup(torch.empty((256, iq2r_v5_gate_bytes(512)), device="meta", dtype=torch.uint8))
+
+
+    with pytest.raises(ValueError, match="TP4"):
+        iq2r_v5_down_lookup(torch.empty((256, iq2r_v5_down_bytes(6144, 256)), device="meta", dtype=torch.uint8))
 
 
 @pytest.mark.skipif(
@@ -37,8 +41,11 @@ def test_lookup_expert_stride_and_kernels():
     assert gate.shape == (256, 16, 48, 640) and gate.dtype == torch.int32
     assert gate.nbytes == original.nbytes and gate.data_ptr() != original.data_ptr()
     weights = (aux(1024, 6144, True), data(iq2r_v5_down_bytes(6144, 512)), aux(6144, 512, False))
+    down = iq2r_v5_down_lookup(weights[1])
+    assert down.shape == (256, 128, 4, 480) and down.dtype == torch.int32
+    assert down.nbytes == weights[1].nbytes and down.data_ptr() != weights[1].data_ptr()
     workspace = IQ2RGlm53Workspace.allocate(2048, 512, device="cuda")
-    for m in (1, 4, 8, 128, 256, 2048):
+    for m in (1, 2, 4, 8, 128, 256, 2048):
         x = torch.randn(m, 6144, device="cuda", generator=gen).bfloat16()
         scale = torch.rand(m, 8, device="cuda", generator=gen)
         # Force nonzero expert offsets on every path, including M1.
@@ -52,3 +59,21 @@ def test_lookup_expert_stride_and_kernels():
         iq2r_glm53_moe_out(x, gate, *weights, scale, ids, out, workspace)
         assert torch.isfinite(ref).all() and ref.count_nonzero()
         assert torch.equal(out, ref), f"lookup mismatch at M={m}"
+        for inp in (original, gate):
+            iq2r_glm53_moe_out(x, inp, weights[0], down, weights[2], scale, ids, out, workspace)
+            assert torch.equal(out, ref), f"down lookup mismatch at M={m}"
+        if m == 2048:
+            shared_add = torch.randn(
+                x.shape, device=x.device, dtype=x.dtype, generator=gen
+            )
+            expected = ref + shared_add
+            iq2r_glm53_moe_out(
+                x, gate, weights[0], down, weights[2], scale, ids, out,
+                workspace, shared_add=shared_add,
+            )
+            assert torch.equal(out, expected)
+            with pytest.raises(ValueError, match="separate contiguous BF16"):
+                iq2r_glm53_moe_out(
+                    x, gate, weights[0], down, weights[2], scale, ids, out,
+                    workspace, shared_add=out,
+                )

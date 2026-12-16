@@ -498,6 +498,12 @@ __device__ __forceinline__ uint32_t iq2r_v5_level_pair(uint32_t odd)
     return ((odd & 0x80200802u)*0x08040201u >> 28) & 15u;
 }
 
+__device__ __forceinline__ uint32_t iq2r_v5_paired_triplet_meta(const IQ2RCompressedTriplet& c)
+{
+    return (iq2r_v5_level_pair(c.paired.y)<<4) | (iq2r_v5_level_pair(c.paired.w)<<12)
+         | (iq2r_v5_level_pair(c.third.y)<<20);
+}
+
 __device__ __forceinline__ uint32_t iq2r_v5_paired_quad_meta(const IQ2RCompressedQuad& q)
 {
     return (iq2r_v5_level_pair(q.first.y)<<4) | (iq2r_v5_level_pair(q.first.w)<<12)
@@ -542,6 +548,52 @@ __device__ __forceinline__ opus::i32x8_t iq2r_v5_paired_atom(
         uint32_t offset;
         asm("v_and_or_b32 %0, %1, %2, %3" : "=v"(offset) : "v"(bits), "s"(0xffcu), "v"(base));
         return *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(codebook)+offset);
+    };
+    out[0]=get(low,even);
+    out[1]=get(low,odd);
+    out[2]=get(low,even>>10);
+    out[3]=get(low,odd>>10);
+    out[4]=get(high,even>>20);
+    out[5]=get(high,odd>>20);
+    out[6]=get(high,__builtin_amdgcn_alignbit(even,hi<<24,22));
+    out[7]=get(high,__builtin_amdgcn_alignbit(odd,hi<<16,22));
+    return out;
+}
+
+// A route owns a single wave. Load two entries per lane and expand
+// eight sign prefixes in LDS. The parity sign is applied after lookup.
+__device__ __forceinline__ void iq2r_v5_half_book(uint64_t* lds,const uint8_t* aux,int lane)
+{
+#pragma unroll
+    for(int u=0;u<2;++u)
+    {
+        const int index=u*64+lane;
+        const uint2 word=reinterpret_cast<const uint2*>(aux)[index];
+        const int base=(index/32)*256+index%32;
+#pragma unroll
+        for(int k=0;k<8;++k)
+        {
+            const uint32_t bits=((k&1)<<7)|((k&2)<<14)|((k&4)<<21)|((__popc(k)&1)<<31);
+            const uint2 v=make_uint2(word.x|bits,word.y|bits);
+            reinterpret_cast<uint2*>(lds)[base+k*32]=v;
+        }
+    }
+}
+
+__device__ __forceinline__ opus::i32x8_t iq2r_v5_half_atom(
+    uint32_t even, uint32_t encoded, uint32_t hi,
+    const uint64_t* codebook, uint32_t low, uint32_t high)
+{
+    const uint32_t odd=(encoded&~0x80200802u)|(even&0x80200802u);
+
+    opus::i32x8_t out;
+    // A class now spans 2 KiB. Halve the class and route offsets
+    // together, then apply the parity-bit correction to the high byte.
+    auto get=[&](uint32_t base,uint32_t bits) {
+        uint32_t offset;
+        asm("v_and_or_b32 %0, %1, %2, %3" : "=v"(offset) : "v"(bits), "s"(0x7fcu), "v"(base>>1));
+        const uint32_t word=*reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(codebook)+offset);
+        return word^((bits&0x800u)<<20);
     };
     out[0]=get(low,even);
     out[1]=get(low,odd);
@@ -1192,7 +1244,7 @@ __global__ __launch_bounds__(64*Waves,2) void glm53_gate_prefill_kernel(
         } reuse;
     };
     __shared__ Storage shared;
-    const int lane=threadIdx.x,wave=threadIdx.y,linear=wave*64+lane;
+    const int lane=threadIdx.x,wave=Signed ? __builtin_amdgcn_readfirstlane(threadIdx.y) : threadIdx.y,linear=wave*64+lane;
     const int lane_row=lane%16,lane_group=lane/16;
     const int nt=task_count[0];
     int previous_expert=-1;
@@ -1426,7 +1478,7 @@ __device__ __forceinline__ opus::i32x8_t glm53_sign_atom(const IQ2RCompressedTri
     return decoded.words;
 }
 
-template<int Atom,int Classes,int Entries>
+template<int Atom,int Classes,int Entries,bool Signed=false>
 __device__ __forceinline__ void glm53_decode_packed_atom(
     const IQ2RCompressedTriplet& compressed,
     const uint64_t* codebook,
@@ -1445,16 +1497,22 @@ __device__ __forceinline__ void glm53_decode_packed_atom(
                                        : compressed.third.y;
     if constexpr(Entries == 64)
     {
-        const uint32_t metadata = iq2r_v5_triplet_metadata(compressed);
-        const IQ2RLevels levels = given_levels ? *given_levels : iq2r_levels<Classes,Entries>(metadata);
+        const uint32_t metadata = Signed ? iq2r_v5_paired_triplet_meta(compressed) : iq2r_v5_triplet_metadata(compressed);
+        const IQ2RLevels levels = given_levels ? *given_levels : iq2r_levels<Classes,Signed ? 512 : Entries>(metadata);
         const uint32_t idx_hi = Atom == 0 ? (compressed.third.z & 0xFFFFu)
                               : Atom == 1 ? (compressed.third.z >> 16)
                                           : (compressed.third.w & 0xFFFFu);
-        const uint32_t* book0 = reinterpret_cast<const uint32_t*>(
-            reinterpret_cast<const uint8_t*>(codebook) + iq2r_copy_offset<Classes>(levels.low, Atom));
-        const uint32_t* book1 = reinterpret_cast<const uint32_t*>(
-            reinterpret_cast<const uint8_t*>(codebook) + iq2r_copy_offset<Classes>(levels.high, Atom));
-        weight_fragment = iq2r_v5_decode_atom(index_lows, signs, idx_hi, book0, book1, nullptr);
+        if constexpr(Signed)
+            weight_fragment = iq2r_v5_paired_atom(index_lows,signs,idx_hi,codebook,
+                iq2r_copy_offset<Classes>(levels.low,Atom),iq2r_copy_offset<Classes>(levels.high,Atom));
+        else
+        {
+            const uint32_t* book0 = reinterpret_cast<const uint32_t*>(
+                reinterpret_cast<const uint8_t*>(codebook) + iq2r_copy_offset<Classes>(levels.low, Atom));
+            const uint32_t* book1 = reinterpret_cast<const uint32_t*>(
+                reinterpret_cast<const uint8_t*>(codebook) + iq2r_copy_offset<Classes>(levels.high, Atom));
+            weight_fragment = iq2r_v5_decode_atom(index_lows, signs, idx_hi, book0, book1, nullptr);
+        }
         scale_b = given_scales ? (*given_scales >> (Atom * 8)) & 255u : iq2r_scale_b<Classes>(packed_bases, metadata, Atom);
         return;
     }
@@ -1487,7 +1545,7 @@ __device__ __forceinline__ void glm53_decode_packed_atom(
 // TP4 down, K tiles outermost: the three atoms of a triplet share
 // each K tile's activation fragment, metadata swap and scale bytes. Each
 // atom's sum still accumulates ((k0+k1)+k2)+k3 from zero-initialized MFMAs.
-template<int KT,int MAtoms,int Classes,int Entries>
+template<int KT,int MAtoms,int Classes,int Entries,bool Signed>
 __device__ __forceinline__ void glm53_down_tp4_triplet(
     const IQ2RCompressedTriplet (&compressed)[KT],const uint64_t* codebook,uint64_t bases,
     const uint8_t* input,const uint8_t* scales,int active_m,int lane_row,int lane_group,
@@ -1506,11 +1564,20 @@ __device__ __forceinline__ void glm53_down_tp4_triplet(
             *reinterpret_cast<uint4*>(a.bytes)=*reinterpret_cast<const uint4*>(input+((r*K+col)^((r&15)<<4)));
             *reinterpret_cast<uint4*>(a.bytes+16)=*reinterpret_cast<const uint4*>(input+((r*K+col+64)^((r&15)<<4)));
             const uint32_t sa=scales[r*(K/32)+kt*4+lane_group];
+            IQ2RLevels lv{};
+            uint32_t sc=0;
+            if constexpr(Signed)
+            {
+                const uint32_t meta=iq2r_v5_paired_triplet_meta(compressed[kt]);
+                lv=iq2r_levels<Classes,512>(meta);
+                sc=iq2r_scale_bytes<Classes>(iq2r_kt_bases<Classes>(bases,kt),meta);
+                asm volatile("" : "+v"(lv.low),"+v"(lv.high),"+v"(sc));
+            }
             auto mma=opus::mfma<opus::fp8_t,opus::fp8_t,opus::fp32_t,16,16,128>{};
 #define GLM53_TP4_TRIPLET_ATOM(ATOM) \
             { \
                 opus::i32x8_t w;uint32_t sb; \
-                glm53_decode_packed_atom<ATOM,Classes,Entries>(compressed[kt],codebook,iq2r_kt_bases<Classes>(bases,kt),w,sb); \
+                glm53_decode_packed_atom<ATOM,Classes,Entries,Signed>(compressed[kt],codebook,iq2r_kt_bases<Classes>(bases,kt),w,sb,Signed ? &lv : nullptr,Signed ? &sc : nullptr); \
                 const opus::vector_t<float,4> part=mma(w,a.words,opus::vector_t<float,4>{},sb,sa); \
                 if(kt==0)sum[ATOM][m]=part; \
                 else \
@@ -1519,6 +1586,10 @@ __device__ __forceinline__ void glm53_down_tp4_triplet(
             }
             GLM53_TP4_TRIPLET_ATOM(0) GLM53_TP4_TRIPLET_ATOM(1) GLM53_TP4_TRIPLET_ATOM(2)
 #undef GLM53_TP4_TRIPLET_ATOM
+            // Bound the lifetimes of the three FP32 partials without
+            // changing the K order. Unconstrained scheduling spills.
+            if constexpr(Signed)
+                if(kt%2==1) asm volatile("" : "+v"(sum[0][m]),"+v"(sum[1][m]),"+v"(sum[2][m]));
         }
     }
 }
@@ -1605,7 +1676,7 @@ __device__ __forceinline__ void glm53_shared_down_item(const Glm53SharedArgs& sh
     else glm53_shared_down_item_ma<KT,4>(sh,output,rows,item);
 }
 
-template<int Waves,int MAtoms,int Groups,int XCD,int TaskGroup,int KT,int Occupancy,int Classes,int Entries>
+template<int Waves,int MAtoms,int Groups,int XCD,int TaskGroup,int KT,int Occupancy,int Classes,int Entries,bool Signed=false>
 __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
     const opus::fp8_t* __restrict__ activations,
     const uint8_t* __restrict__ activation_scales,
@@ -1619,7 +1690,7 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
 #if defined(__gfx950__)
     constexpr int K=KT*128,Rows=16*MAtoms,Columns=48*Waves*Groups,Threads=64*Waves;
     struct Storage {
-        alignas(16) uint64_t codebook[iq2r_codebook_words<Classes,Entries>()];
+        alignas(16) uint64_t codebook[Signed ? 2048 : iq2r_codebook_words<Classes,Entries>()];
         alignas(16) uint8_t input[Rows*K];
         uint8_t scales[Rows*(K/32)];
     };
@@ -1671,6 +1742,8 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
                 iq2r_stage_codebook_async<Entries,Waves>(shared.codebook,aux,wave,lane);
                 form_book=true;
             }
+            else if constexpr(Signed)
+                iq2r_v5_signed_book<Threads>(shared.codebook,aux,linear);
             else
                 iq2r_stage_codebook_async<iq2r_codebook_words<Classes,Entries>(),Waves>(shared.codebook,aux,wave,lane);
             previous_expert=expert;
@@ -1738,7 +1811,7 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
 #pragma unroll
                     for(int kt=1;kt<KT;kt+=2)compressed[kt].third.w>>=4;
                 opus::vector_t<float,4> sums[3][MAtoms];
-                glm53_down_tp4_triplet<KT,MAtoms,Classes,Entries>(compressed,shared.codebook,bases,shared.input,shared.scales,active_m,lane_row,lane_group,sums);
+                glm53_down_tp4_triplet<KT,MAtoms,Classes,Entries,Signed>(compressed,shared.codebook,bases,shared.input,shared.scales,active_m,lane_row,lane_group,sums);
 #pragma unroll
                 for(int atom=0;atom<3;++atom)
 #pragma unroll
@@ -1763,7 +1836,7 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
 // each wave decodes a K128 weight triplet once and applies it to every row
 // atom. K tiles are outermost, so each output still accumulates
 // ((k0+k1)+k2)+k3 from zero-initialized per-tile MFMAs, as in glm53_down_tp4_kernel.
-template<int Waves,int Groups,int XCD,int TaskGroup,int KT,int Chunks,int Occupancy,int Classes,int Entries>
+template<int Waves,int Groups,int XCD,int TaskGroup,int KT,int Chunks,int Occupancy,int Classes,int Entries,bool Signed=false>
 __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_prefill_tp4_kernel(
     const opus::fp8_t* __restrict__ activations,
     const uint8_t* __restrict__ activation_scales,
@@ -1777,7 +1850,7 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_prefill_tp4_ker
 #if defined(__gfx950__)
     constexpr int MAtoms=4,K=KT*128,Rows=16*MAtoms,Columns=48*Waves*Groups,Threads=64*Waves;
     struct Storage {
-        alignas(16) uint64_t codebook[iq2r_codebook_words<Classes,Entries>()];
+        alignas(16) uint64_t codebook[Signed ? 2048 : iq2r_codebook_words<Classes,Entries>()];
         alignas(16) uint8_t input[Rows*K];
         uint8_t scales[Rows*(K/32)];
     };
@@ -1815,7 +1888,10 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_prefill_tp4_ker
         const uint8_t* aux=all_auxiliary+static_cast<int64_t>(expert)*auxiliary_bytes;
         if(previous_expert!=expert)
         {
-            iq2r_v2_book_form<Threads,Entries>(shared.codebook,iq2r_v2_book_base_load<Threads,Entries>(aux,linear),linear);
+            if constexpr(Signed)
+                iq2r_v5_signed_book<Threads>(shared.codebook,aux,linear);
+            else
+                iq2r_v2_book_form<Threads,Entries>(shared.codebook,iq2r_v2_book_base_load<Threads,Entries>(aux,linear),linear);
             previous_expert=expert;
         }
         for(int row_base=begin;row_base<begin+count;row_base+=Rows)
@@ -1877,12 +1953,12 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_prefill_tp4_ker
                         // zeroed and then assigned: initialized directly, ROCm 7.2 adds
                         // eight instructions to this loop and the kernel runs ~15% slower.
                         IQ2RLevels lv{};uint32_t sc=0;
-                        const uint32_t meta=iq2r_triplet_meta<Entries>(current);
-                        lv=iq2r_levels<Classes,Entries>(meta);
+                        const uint32_t meta=Signed ? iq2r_v5_paired_triplet_meta(current) : iq2r_triplet_meta<Entries>(current);
+                        lv=iq2r_levels<Classes,Signed ? 512 : Entries>(meta);
                         sc=iq2r_scale_bytes<Classes>(iq2r_kt_bases<Classes>(bases,kt),meta);
-                        glm53_decode_packed_atom<0,Classes,Entries>(current,shared.codebook,iq2r_kt_bases<Classes>(bases,kt),w[0],sb[0],&lv,&sc);
-                        glm53_decode_packed_atom<1,Classes,Entries>(current,shared.codebook,iq2r_kt_bases<Classes>(bases,kt),w[1],sb[1],&lv,&sc);
-                        glm53_decode_packed_atom<2,Classes,Entries>(current,shared.codebook,iq2r_kt_bases<Classes>(bases,kt),w[2],sb[2],&lv,&sc);
+                        glm53_decode_packed_atom<0,Classes,Entries,Signed>(current,shared.codebook,iq2r_kt_bases<Classes>(bases,kt),w[0],sb[0],&lv,&sc);
+                        glm53_decode_packed_atom<1,Classes,Entries,Signed>(current,shared.codebook,iq2r_kt_bases<Classes>(bases,kt),w[1],sb[1],&lv,&sc);
+                        glm53_decode_packed_atom<2,Classes,Entries,Signed>(current,shared.codebook,iq2r_kt_bases<Classes>(bases,kt),w[2],sb[2],&lv,&sc);
 #pragma unroll
                         for(int m=0;m<MAtoms;++m)
                         {
@@ -1892,16 +1968,21 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_prefill_tp4_ker
                             *reinterpret_cast<uint4*>(a.bytes)=*reinterpret_cast<const uint4*>(shared.input+((r*K+col)^((r&15)<<4)));
                             *reinterpret_cast<uint4*>(a.bytes+16)=*reinterpret_cast<const uint4*>(shared.input+((r*K+col+64)^((r&15)<<4)));
                             const uint32_t sa=shared.scales[r*(K/32)+kt*4+lane_group];
+                            opus::vector_t<float,4> parts[3]={};
 #pragma unroll
                             for(int atom=0;atom<3;++atom)
                             {
                                 auto mma=opus::mfma<opus::fp8_t,opus::fp8_t,opus::fp32_t,16,16,128>{};
-                                opus::vector_t<float,4> part{};
-                                part=mma(w[atom],a.words,part,sb[atom],sa);
-                                if(Entries==64 ? pass==0 : kt==0)sum[m][atom]=part;
-                                else
+                                parts[atom]=mma(w[atom],a.words,parts[atom],sb[atom],sa);
+                            }
+                            // Schedule the three independent products before the adds.
+                            if constexpr(Signed)
+                                asm volatile("" : "+v"(parts[0]),"+v"(parts[1]),"+v"(parts[2]));
 #pragma unroll
-                                    for(int c=0;c<4;++c)sum[m][atom][c]+=part[c];
+                            for(int atom=0;atom<3;++atom)
+                            {
+                                if(Entries==64 ? pass==0 : kt==0)sum[m][atom]=parts[atom];
+                                else sum[m][atom]+=parts[atom];
                             }
                         }
                         current=next;
@@ -2206,11 +2287,12 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
 
 // Weighted top-k sum for one N chunk of tiled prefill route outputs: one FP32
 // FMA per route in route order, then one BF16 rounding.
-template<int Chunks,int TopK>
+template<int Chunks,int TopK,bool Add>
 __global__ __launch_bounds__(128) void glm53_reduce_chunk_kernel(
     const __hip_bfloat16* __restrict__ route_output,
     const float* __restrict__ route_weights,const int32_t* __restrict__ scatter,
-    __hip_bfloat16* __restrict__ output,int tokens,int chunk)
+    __hip_bfloat16* __restrict__ output,int tokens,int chunk,
+    const __hip_bfloat16* __restrict__ shared_add)
 {
 #if defined(__gfx950__)
     constexpr int Width=6144/Chunks,Tiles=(Width+1023)/1024;
@@ -2218,6 +2300,10 @@ __global__ __launch_bounds__(128) void glm53_reduce_chunk_kernel(
     const int local=tile*1024+threadIdx.x*8;
     if(token>=tokens || local>=Width)return;
     const int col=chunk*Width+local;
+    const int64_t offset=static_cast<int64_t>(token)*6144+col;
+    opus::vector_t<opus::bf16_t,8> shared_values;
+    if constexpr(Add)
+        *reinterpret_cast<uint4*>(&shared_values)=*reinterpret_cast<const uint4*>(shared_add+offset);
     float sums[8]={};
 #pragma unroll
     for(int route=0;route<TopK;++route)
@@ -2233,7 +2319,14 @@ __global__ __launch_bounds__(128) void glm53_reduce_chunk_kernel(
     }
     opus::vector_t<opus::bf16_t,8> packed;
 #pragma unroll
-    for(int i=0;i<8;++i)packed[i]=__builtin_bit_cast(opus::bf16_t,__float2bfloat16(sums[i]));
+    for(int i=0;i<8;++i)
+    {
+        // Match the two BF16 roundings of torch.add(routed, shared).
+        __hip_bfloat16 v=__float2bfloat16(sums[i]);
+        if constexpr(Add)
+            v=__float2bfloat16(__bfloat162float(v)+static_cast<float>(shared_values[i]));
+        packed[i]=__builtin_bit_cast(opus::bf16_t,v);
+    }
     *reinterpret_cast<uint4*>(output+static_cast<int64_t>(token)*6144+col)=*reinterpret_cast<const uint4*>(&packed);
 #endif
 }
@@ -2345,7 +2438,7 @@ __device__ __forceinline__ float glm53_route9_shared_value(const float* units,in
 // copies, so a wave loads only its expert's 4 KB book and forms the copies in
 // its LDS slot (iq2r_v2_form_copies): routes 4.. before issuing their weight
 // loads, routes 0-3 after.
-template<int KT,int Classes,int Triplets,int Entries=512>
+template<int KT,int Classes,int Triplets,int Entries=512,bool Signed=false>
 __global__ __launch_bounds__(512,1) void glm53_down_route9_v2_kernel(
     const opus::fp8_t* __restrict__ activations,
     const uint8_t* __restrict__ scales,
@@ -2359,7 +2452,7 @@ __global__ __launch_bounds__(512,1) void glm53_down_route9_v2_kernel(
 {
 #if defined(__gfx950__)
     constexpr int Routes=8,Atoms=3,N=6144,K=KT*128,Columns=Triplets*Atoms*16;
-    constexpr int BookWords=iq2r_codebook_words<Classes,Entries>();
+    constexpr int BookWords=Signed ? 1024 : iq2r_codebook_words<Classes,Entries>();
     struct Storage {
         alignas(16) uint64_t codebook[Routes][BookWords];
         // Columns results per route, then a spare slot (padded to 16 bytes)
@@ -2400,7 +2493,11 @@ __global__ __launch_bounds__(512,1) void glm53_down_route9_v2_kernel(
     uint4 book_base[4];
     if(valid)
     {
-        if constexpr(Entries==64)
+        if constexpr(Signed)
+        {
+            iq2r_v5_half_book(shared.codebook[route],aux,lane);
+        }
+        else if constexpr(Entries==64)
             iq2r_stage_codebook_async<128,1>(shared.codebook[route],aux,0,lane);
         else
         {
@@ -2500,7 +2597,20 @@ __global__ __launch_bounds__(512,1) void glm53_down_route9_v2_kernel(
                     const IQ2RCompressedTriplet& c=compressed[t][ktile];
                     opus::i32x8_t b[3];
                     uint32_t sb_packed;
-                    if constexpr(Entries==64)
+                    if constexpr(Signed)
+                    {
+                        const uint32_t meta=iq2r_v5_paired_triplet_meta(c);
+                        const IQ2RLevels lv=iq2r_levels<Classes,512>(meta,route_bits);
+                        sb_packed=iq2r_scale_bytes<Classes>(iq2r_kt_bases<Classes>(bases[t],ktile),meta);
+                        const uint64_t* cb=shared.codebook[0];
+                        b[0]=iq2r_v5_half_atom(c.paired.x,c.paired.y,c.third.z,cb,
+                            iq2r_copy_offset<Classes>(lv.low,0,route_high),iq2r_copy_offset<Classes>(lv.high,0,route_high));
+                        b[1]=iq2r_v5_half_atom(c.paired.z,c.paired.w,c.third.z>>16,cb,
+                            iq2r_copy_offset<Classes>(lv.low,1,route_high),iq2r_copy_offset<Classes>(lv.high,1,route_high));
+                        b[2]=iq2r_v5_half_atom(c.third.x,c.third.y,c.third.w,cb,
+                            iq2r_copy_offset<Classes>(lv.low,2,route_high),iq2r_copy_offset<Classes>(lv.high,2,route_high));
+                    }
+                    else if constexpr(Entries==64)
                     {
                         const uint32_t meta=iq2r_v5_triplet_metadata(c);
                         const IQ2RLevels lv=iq2r_levels<Classes,64>(meta);
@@ -2552,6 +2662,20 @@ __global__ __launch_bounds__(512,1) void glm53_down_route9_v2_kernel(
     if(sh.down!=nullptr)
         glm53_route9_shared_units<KT,Triplets>(sh,token,first,route,lane,shared.shared_units);
     __syncthreads();
+    // One lane for each of the 48 outputs. Keep route order fixed.
+    if constexpr(Signed && KT==4 && Triplets==1)
+    {
+        if(route==0 && lane<Columns)
+        {
+            float combined=0.0f;
+#pragma unroll
+            for(int r=0;r<8;++r)
+                combined=fmaf(__bfloat162float(shared.routes[r][lane]),weights[r],combined);
+            if(sh.down!=nullptr)combined+=glm53_route9_shared_value<KT>(shared.shared_units,lane_group,lane_row);
+            output[static_cast<int64_t>(token)*N+first*16+lane]=__float2bfloat16(combined);
+        }
+    }
+    else
     if(route==0 && lane_group<Triplets)
     {
 #pragma unroll
@@ -3295,6 +3419,39 @@ __device__ __forceinline__ void glm53_cross_k_decode_mfma(
     uint64_t (&pending)[4],bool first_k,bool next_k,IQ2RLevels& carried,
     const uint64_t* v5_sign_lut)
 {
+    if constexpr(Signed && MAtoms==1)
+    {
+        // Issue all four signed fragments before consuming the first.
+        // The compiler tracks LDS reads and emits the corresponding waits.
+        constexpr int Depth=3;
+        opus::i32x8_t fragment[4];
+        const uint32_t meta=iq2r_v5_paired_quad_meta(compressed);
+        const IQ2RLevels levels=iq2r_levels<Classes,512>(meta);
+        uint32_t sb=iq2r_scale_bytes<Classes>(bases,meta);
+#pragma unroll
+        for(int stage=0;stage<4+Depth;++stage)
+        {
+            if(stage<4)
+            {
+                const int n=stage;
+                const uint32_t x=n==0?compressed.first.x:n==1?compressed.first.z:n==2?compressed.second.x:compressed.second.z;
+                const uint32_t y=n==0?compressed.first.y:n==1?compressed.first.w:n==2?compressed.second.y:compressed.second.w;
+                const uint32_t z=(n<2 ? compressed.metadata : compressed.ext)>>(16*(n&1));
+                fragment[n]=iq2r_v5_paired_atom(x,y,z,codebook,iq2r_copy_offset<Classes>(levels.low,n),iq2r_copy_offset<Classes>(levels.high,n));
+                asm volatile("" ::: "memory");
+            }
+            if(stage>=Depth)
+            {
+                const int atom=stage-Depth;
+                asm volatile("" : "+v"(fragment[atom]));
+                auto mma=opus::mfma<opus::fp8_t,opus::fp8_t,opus::fp32_t,16,16,128>{};
+                accumulators[0][atom]=mma(activation[0].words,fragment[atom],accumulators[0][atom],
+                                          scale_a[0],(sb>>(atom*8))&255u,opus::number<0>{},opus::number<0>{});
+
+            }
+        }
+        return;
+    }
     if constexpr(Entries==64)
     {
         glm53_quad_decode_mfma<MAtoms,Classes,Entries,Signed>(compressed,codebook,bases,activation,scale_a,accumulators,active_m,v5_sign_lut);
@@ -3366,17 +3523,22 @@ __global__ __launch_bounds__(512,4) void glm53_gate_decode_nobarrier_v2_kernel(
     __shared__ Storage shared;
     const int lane=threadIdx.x,wave=threadIdx.y;
     const int lane_row=lane%16,lane_group=lane/16;
-    // Shared expert items first, strided over the workgroups.
+    // Only TP4 signed gates with at least four rows use leading
+    // shared blocks. The small grid keeps its original shared span.
+    const int leading=Signed && sh.tokens>=4 && sh.routed_blocks>0
+        ? static_cast<int>(gridDim.x)-sh.routed_blocks : 0;
+    const int routed_id=static_cast<int>(blockIdx.x)-leading;
     {
-        const int2 span=glm53_shared_span(sh);
+        const int2 span=leading ? make_int2(static_cast<int>(blockIdx.x),static_cast<int>(gridDim.x))
+                                : glm53_shared_span(sh);
         for(int item=span.x;item>=0 && item<glm53_shared_gate_items<NT>(sh);item+=span.y)
             glm53_shared_gate_item<NT,2>(sh,activations,scales,item,&shared.partial[0][0][0][0]);
-        if(static_cast<int>(blockIdx.x)>=glm53_routed_grid(sh))return;
+        if(routed_id<0 || routed_id>=glm53_routed_grid(sh))return;
     }
     const int num_tasks=task_count[0];
     const int total=num_tasks*NT;
     int current_expert=-1;
-    const int xcd=blockIdx.x%8,rank=blockIdx.x/8,ranks=(glm53_routed_grid(sh)-xcd+7)/8;
+    const int xcd=routed_id%8,rank=routed_id/8,ranks=(glm53_routed_grid(sh)-xcd+7)/8;
     const int per=(total+7)/8,tall=total%8==0?8:total%8;
     const int first=xcd<tall?xcd*per:tall*per+(xcd-tall)*(per-1);
     const int length=xcd<tall?per:per-1;
@@ -3744,7 +3906,7 @@ Glm53SharedArgs glm53_shared_args(const aiter_tensor_t& gate,
 }
 
 // Down K (256 or 512) and codebook size (512 or 1024) of a packed down stack.
-struct Glm53DownShape { int intermediate; int entries; };
+struct Glm53DownShape { int intermediate; int entries; bool signed_lookup; };
 
 Glm53DownShape glm53_down_shape(const aiter_tensor_t& activations,
                                 const aiter_tensor_t& scales,
@@ -3757,15 +3919,26 @@ Glm53DownShape glm53_down_shape(const aiter_tensor_t& activations,
         auxiliary.dim() == 2 && auxiliary.size(1) == glm53_auxiliary_bytes(kGlm53Hidden, intermediate, 3, 64) ? 64
         : auxiliary.dim() == 2 && auxiliary.size(1) == glm53_auxiliary_bytes(kGlm53Hidden, intermediate, 3, 1024) ? 1024
         : 512;
-    glm53_check_stack(data, auxiliary, expected_data_bytes(kGlm53Hidden, intermediate, entries),
-                      glm53_auxiliary_bytes(kGlm53Hidden, intermediate, 3, entries));
+    const bool signed_lookup = data.dtype() == AITER_DTYPE_i32 && data.dim() == 4 &&
+        data.size(0) == kGlm53Experts && data.size(1) == 128 && data.size(2) == 4 &&
+        data.size(3) == kV5TripletBytes / 4 && intermediate == 512 && entries == 64;
+    if(signed_lookup)
+    {
+        AITER_CHECK(auxiliary.dtype() == AITER_DTYPE_u8 && auxiliary.size(0) == kGlm53Experts,
+                    "GLM-5.3 IQ2R signed down requires a TP4 v5 auxiliary");
+    }
+    else
+    {
+        glm53_check_stack(data, auxiliary, expected_data_bytes(kGlm53Hidden, intermediate, entries),
+                          glm53_auxiliary_bytes(kGlm53Hidden, intermediate, 3, entries));
+    }
     AITER_CHECK(activations.dtype() == AITER_DTYPE_fp8 && activations.dim() == 2 &&
                     activations.size(0) % kGlm53RouteSlots == 0,
                 "GLM-5.3 IQ2R down input must be FP8 [tokens*9, K]");
     AITER_CHECK(scales.dtype() == AITER_DTYPE_u8 && scales.dim() == 2 &&
                     scales.size(0) == activations.size(0) && scales.size(1) == intermediate / kScaleBlock,
                 "GLM-5.3 IQ2R down scales must be uint8 [routes, K/32]");
-    return {intermediate, entries};
+    return {intermediate, entries, signed_lookup};
 }
 
 } // namespace
@@ -3868,16 +4041,21 @@ void iq2r_glm53_gate_out(const aiter_tensor_t& activations,
                               : glm53_gate_prefill_kernel<4, 8, 4, 2, 8, C, 512>)
                        : (tp4 ? glm53_gate_decode_nobarrier_v2_kernel<16, C, 512>
                               : glm53_gate_decode_nobarrier_v2_kernel<8, C, 512>));
-    const int routed_blocks = static_cast<int>(grid_multiplier) * static_cast<int>(get_num_cu_func());
+    // The task count is bounded by the number of routes and by
+    // one partial task per expert plus the complete 16-row tasks.
+    const bool full_grid = signed_lookup && !prefill && tokens >= 4;
+    const int routed_blocks = full_grid
+        ? 16 * std::min(8 * tokens, kGlm53Experts + (8 * tokens + 15) / 16)
+        : static_cast<int>(grid_multiplier) * static_cast<int>(get_num_cu_func());
     Glm53SharedArgs launch_sh = sh;
     int shared_blocks = 0;
     if(sh.gate != nullptr)
     {
         const int rows = 16 * glm53_shared_ma(tokens);
         const int items = (tokens + rows - 1) / rows * (tp4 ? 16 : 8) * 4;
-        // Own workgroups only if every workgroup is resident at once (two
-        // per CU); otherwise they would start last.
-        if(routed_blocks + items <= 2 * static_cast<int>(get_num_cu_func()))
+        // In a persistent grid start shared blocks separately only
+        // when both sets of blocks can be resident together.
+        if(full_grid || routed_blocks + items <= 2 * static_cast<int>(get_num_cu_func()))
         {
             shared_blocks           = items;
             launch_sh.routed_blocks = routed_blocks;
@@ -3918,7 +4096,7 @@ void iq2r_glm53_down_out(const aiter_tensor_t& activations,
                          const aiter_tensor_t& shared_down_scales,
                          const aiter_tensor_t& shared_act)
 {
-    const auto [K, entries] = glm53_down_shape(activations, scales, data, auxiliary);
+    const auto [K, entries, signed_lookup] = glm53_down_shape(activations, scales, data, auxiliary);
     const bool tp4 = K == 512;
     glm53_check_device({&activations, &scales, &auxiliary, &tasks, &task_count, &output}, data);
     const int routes = static_cast<int>(activations.size(0));
@@ -3957,7 +4135,7 @@ void iq2r_glm53_down_out(const aiter_tensor_t& activations,
         static_cast<const int32_t*>(tasks.data_ptr()),                                      \
         static_cast<const int32_t*>(task_count.data_ptr()),                                 \
         static_cast<__hip_bfloat16*>(output.data_ptr()), routes, static_cast<int>(data.size(0)),             \
-        static_cast<int>(data.size(1)), static_cast<int>(auxiliary.size(1)), launch_sh
+        static_cast<int>(expected_data_bytes(kGlm53Hidden, K, entries)), static_cast<int>(auxiliary.size(1)), launch_sh
     // Single: one 16-row atom per pass for decode-sized tasks, three workgroups per CU.
 #define GLM53_DOWN_LAUNCH(E)                                                                            \
     if(tp4 && kernel == kGlm53DownSingle2)                                                              \
@@ -3972,7 +4150,13 @@ void iq2r_glm53_down_out(const aiter_tensor_t& activations,
     else                                                                                                \
         hipLaunchKernelGGL((glm53_down_tp8_ordered_kernel<4, 2, 2, 8, 4, C, E>),                        \
                            grid, dim3(64, 4), 0, getCurrentHIPStream(), GLM53_DOWN_ARGS);
-    if(entries == 64)
+    if(signed_lookup)
+    {
+        const auto down = kernel == kGlm53DownSingle2 ? glm53_down_tp4_kernel<4, 1, 2, 8, 4, 4, 2, C, 64, true>
+                                                      : glm53_down_tp4_kernel<4, 1, 2, 8, 4, 4, 3, C, 64, true>;
+        hipLaunchKernelGGL(down, grid, dim3(64, 4), 0, getCurrentHIPStream(), GLM53_DOWN_ARGS);
+    }
+    else if(entries == 64)
     {
         GLM53_DOWN_LAUNCH(64)
     }
@@ -4001,7 +4185,7 @@ void iq2r_glm53_down_route9_out(const aiter_tensor_t& activations,
                                 const aiter_tensor_t& shared_down_scales,
                                 const aiter_tensor_t& shared_act)
 {
-    const auto [K, entries] = glm53_down_shape(activations, scales, data, auxiliary);
+    const auto [K, entries, signed_lookup] = glm53_down_shape(activations, scales, data, auxiliary);
     glm53_check_device({&activations, &scales, &auxiliary, &expert_ids, &scatter, &route_weights, &output}, data);
     const int routes = static_cast<int>(activations.size(0));
     const int tokens = routes / kGlm53RouteSlots;
@@ -4021,7 +4205,8 @@ void iq2r_glm53_down_route9_out(const aiter_tensor_t& activations,
     // One triplet gives the small v5 book enough parallel work at TP4 M4.
     const int triplets = tokens>=4 && !(entries==64 && K==512) ? 2 : 1;
     const auto kernel =
-        entries == 64
+        signed_lookup ? glm53_down_route9_v2_kernel<4, C, 1, 64, true>
+        : entries == 64
             ? (K == 512 ? (triplets == 2 ? glm53_down_route9_v2_kernel<4, C, 2, 64> : glm53_down_route9_v2_kernel<4, C, 1, 64>)
                         : (triplets == 2 ? glm53_down_route9_v2_kernel<2, C, 2, 64> : glm53_down_route9_v2_kernel<2, C, 1, 64>))
         : entries == 1024
@@ -4042,13 +4227,13 @@ void iq2r_glm53_down_route9_out(const aiter_tensor_t& activations,
                        static_cast<const int32_t*>(scatter.data_ptr()),
                        static_cast<const float*>(route_weights.data_ptr()),
                        static_cast<__hip_bfloat16*>(output.data_ptr()),
-                       static_cast<int>(data.size(1)),
+                       static_cast<int>(expected_data_bytes(kGlm53Hidden, K, entries)),
                        static_cast<int>(auxiliary.size(1)),
                        sh);
     HIP_CALL_LAUNCH(hipGetLastError());
 }
 
-void iq2r_glm53_down_reduce_out(const aiter_tensor_t& activations,
+static void glm53_down_reduce_impl(const aiter_tensor_t& activations,
                                 const aiter_tensor_t& scales,
                                 const aiter_tensor_t& data,
                                 const aiter_tensor_t& auxiliary,
@@ -4058,9 +4243,10 @@ void iq2r_glm53_down_reduce_out(const aiter_tensor_t& activations,
                                 const aiter_tensor_t& scatter,
                                 const aiter_tensor_t& route_weights,
                                 aiter_tensor_t& output,
-                                int64_t chunks)
+                                int64_t chunks,
+                                const aiter_tensor_t* shared_add)
 {
-    const auto [K, entries] = glm53_down_shape(activations, scales, data, auxiliary);
+    const auto [K, entries, signed_lookup] = glm53_down_shape(activations, scales, data, auxiliary);
     glm53_check_device(
         {&activations, &scales, &auxiliary, &tasks, &task_count, &route_output, &scatter, &route_weights, &output},
         data);
@@ -4078,6 +4264,17 @@ void iq2r_glm53_down_reduce_out(const aiter_tensor_t& activations,
                     output.size(1) == kGlm53Hidden,
                 "GLM-5.3 IQ2R prefill output must be BF16 [tokens, 6144]");
     AITER_CHECK(chunks == 1 || chunks == 2, "GLM-5.3 IQ2R prefill down splits N into 1 or 2 chunks");
+    const __hip_bfloat16* add=nullptr;
+    if(shared_add!=nullptr)
+    {
+        glm53_check_device({shared_add},data);
+        AITER_CHECK(shared_add->dtype()==AITER_DTYPE_bf16 && shared_add->dim()==2 &&
+                        shared_add->size(0)==tokens && shared_add->size(1)==kGlm53Hidden &&
+                        shared_add->data_ptr()!=output.data_ptr() &&
+                        reinterpret_cast<uintptr_t>(shared_add->data_ptr())%16==0,
+                    "GLM-5.3 IQ2R shared add needs a separate BF16 [tokens, 6144] input");
+        add=static_cast<const __hip_bfloat16*>(shared_add->data_ptr());
+    }
     HipDeviceGuard device_guard(data.device_id);
     const int cus = static_cast<int>(get_num_cu_func());
     for(int chunk = 0; chunk < chunks; ++chunk)
@@ -4090,7 +4287,7 @@ void iq2r_glm53_down_reduce_out(const aiter_tensor_t& activations,
                        static_cast<const uint8_t*>(auxiliary.data_ptr()),                      \
                        static_cast<const int32_t*>(tasks.data_ptr()),                          \
                        static_cast<const int32_t*>(task_count.data_ptr()), __VA_ARGS__,        \
-                       static_cast<int>(data.size(1)), static_cast<int>(auxiliary.size(1)), chunk)
+                       static_cast<int>(expected_data_bytes(kGlm53Hidden, K, entries)), static_cast<int>(auxiliary.size(1)), chunk)
         // TP4: 16 persistent CTAs per CU with weight-stationary K loops, items of
         // 768 columns; TP8: N-wave tiles sharing one cached activation tile.
 #define GLM53_PREFILL_DOWNS(E)                                                                          \
@@ -4106,7 +4303,14 @@ void iq2r_glm53_down_reduce_out(const aiter_tensor_t& activations,
         else                                                                                            \
             GLM53_PREFILL_DOWN((glm53_down_prefill_tp8_kernel<4, 2, 2, 8, 4, 2, C, E>), 8,              \
                                static_cast<__hip_bfloat16*>(route_output.data_ptr()), routes, static_cast<int>(data.size(0)));
-        if(entries == 64)
+        if(signed_lookup)
+        {
+            const auto down = chunks == 1 ? glm53_down_prefill_tp4_kernel<4, 4, 8, 4, 4, 1, 3, C, 64, true>
+                                          : glm53_down_prefill_tp4_kernel<4, 4, 8, 4, 4, 2, 3, C, 64, true>;
+            GLM53_PREFILL_DOWN(down, 16, static_cast<__hip_bfloat16*>(route_output.data_ptr()),
+                               routes, static_cast<int>(data.size(0)));
+        }
+        else if(entries == 64)
         {
             GLM53_PREFILL_DOWNS(64)
         }
@@ -4121,7 +4325,12 @@ void iq2r_glm53_down_reduce_out(const aiter_tensor_t& activations,
 #undef GLM53_PREFILL_DOWNS
 #undef GLM53_PREFILL_DOWN
         const int width = kGlm53Hidden / static_cast<int>(chunks);
-        hipLaunchKernelGGL((chunks == 1 ? glm53_reduce_chunk_kernel<1, kGlm53TopK> : glm53_reduce_chunk_kernel<2, kGlm53TopK>),
+        const auto reduce = add
+            ? (chunks == 1 ? glm53_reduce_chunk_kernel<1, kGlm53TopK, true>
+                           : glm53_reduce_chunk_kernel<2, kGlm53TopK, true>)
+            : (chunks == 1 ? glm53_reduce_chunk_kernel<1, kGlm53TopK, false>
+                           : glm53_reduce_chunk_kernel<2, kGlm53TopK, false>);
+        hipLaunchKernelGGL(reduce,
                            dim3(tokens * ((width + 1023) / 1024)),
                            dim3(128),
                            0,
@@ -4131,9 +4340,43 @@ void iq2r_glm53_down_reduce_out(const aiter_tensor_t& activations,
                            static_cast<const int32_t*>(scatter.data_ptr()),
                            static_cast<__hip_bfloat16*>(output.data_ptr()),
                            tokens,
-                           chunk);
+                           chunk,
+                           add);
     }
     HIP_CALL_LAUNCH(hipGetLastError());
+}
+
+void iq2r_glm53_down_reduce_out(const aiter_tensor_t& activations,
+                                const aiter_tensor_t& scales,
+                                const aiter_tensor_t& data,
+                                const aiter_tensor_t& auxiliary,
+                                const aiter_tensor_t& tasks,
+                                const aiter_tensor_t& task_count,
+                                aiter_tensor_t& route_output,
+                                const aiter_tensor_t& scatter,
+                                const aiter_tensor_t& route_weights,
+                                aiter_tensor_t& output,
+                                int64_t chunks)
+{
+    glm53_down_reduce_impl(activations, scales, data, auxiliary, tasks, task_count,
+                           route_output, scatter, route_weights, output, chunks, nullptr);
+}
+
+void iq2r_glm53_down_reduce_add_out(const aiter_tensor_t& activations,
+                                const aiter_tensor_t& scales,
+                                const aiter_tensor_t& data,
+                                const aiter_tensor_t& auxiliary,
+                                const aiter_tensor_t& tasks,
+                                const aiter_tensor_t& task_count,
+                                aiter_tensor_t& route_output,
+                                const aiter_tensor_t& scatter,
+                                const aiter_tensor_t& route_weights,
+                                aiter_tensor_t& output,
+                                int64_t chunks,
+                                const aiter_tensor_t& shared_add)
+{
+    glm53_down_reduce_impl(activations, scales, data, auxiliary, tasks, task_count,
+                           route_output, scatter, route_weights, output, chunks, &shared_add);
 }
 
 } // namespace aiter
