@@ -7,4 +7,8 @@
 PYBIND11_MODULE(AITER_EXTENSION_NAME, m)
 {
     RMSNORM_QUANT_PYBIND;
+    m.def("add_rmsnorm_permuted",
+          &aiter::add_rmsnorm_permuted,
+          py::arg("out"), py::arg("input"), py::arg("residual_in"), py::arg("residual_out"),
+          py::arg("weight"), py::arg("order"), py::arg("epsilon"));
 }
