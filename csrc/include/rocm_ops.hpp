@@ -2880,6 +2880,26 @@ namespace py = pybind11;
           py::arg("q_eps"),                  \
           py::arg("kv_eps"),                 \
           py::arg("gemma_norm") = false);    \
+    m.def("add_rmsnorm_permuted",            \
+          &aiter::add_rmsnorm_permuted,      \
+          py::arg("out"),                    \
+          py::arg("input"),                  \
+          py::arg("residual_in"),            \
+          py::arg("residual_out"),           \
+          py::arg("weight"),                 \
+          py::arg("order"),                  \
+          py::arg("epsilon"));               \
+    m.def("add_rmsnorm_permuted_fp8",        \
+          &aiter::add_rmsnorm_permuted_fp8,  \
+          py::arg("q"),                      \
+          py::arg("scale"),                  \
+          py::arg("norm"),                   \
+          py::arg("input"),                  \
+          py::arg("residual_in"),            \
+          py::arg("residual_out"),           \
+          py::arg("weight"),                 \
+          py::arg("order"),                  \
+          py::arg("epsilon"));
 
 #define GATED_RMSNORM_QUANT_PYBIND                         \
     m.def("gated_rmsnorm_fp8_group_quant",                 \
