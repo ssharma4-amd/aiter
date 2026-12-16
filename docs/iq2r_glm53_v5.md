@@ -116,14 +116,13 @@ The two signed layouts are bit-exact against the default. Prefill shared-add
 changes where the BF16 rounding happens.
 
 `ATOM_IQ2R_V5_COMM_OVERLAP=1` (TP4 prefill: overlaps the reductions with router
-slices and a permuted RMSNorm) is not bit-exact against the default on this
-branch. The overlap slices the shared expert's gate_up, and at 8K and 16K
-tokens the full GEMM dispatches to FlyDSL while the slices dispatch to ASM/CK.
-Leave it off until that is fixed.
+slices and a permuted RMSNorm). With ATOM 92970454 the slices use the full
+request's FP8 gate dispatch and are probed on every rank before overlapping.
+With all the switches above on, 8K, 16K and 32K first-request outputs are
+byte-identical to the defaults.
 
-ATOM's torch.compile cache key does not include environment variables, while
-these switches are read in traced model code. When comparing settings, use a
-fresh compile cache (`/root/.cache`) for each set of switches.
+ATOM keys its torch.compile cache by the effective IQ2R switches (35873a9e);
+before that, a server could load a graph compiled for other switch settings.
 
 ## Correctness
 
