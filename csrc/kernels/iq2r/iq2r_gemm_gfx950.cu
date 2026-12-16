@@ -3524,7 +3524,7 @@ __device__ __forceinline__ void glm53_cross_k_decode_mfma(
 // formed in LDS from its 4 KB copy 0 (iq2r_v2_book_form); the K loop uses
 // buffer descriptors with scalar offsets; weight loads are non-temporal. Two
 // workgroups share a CU.
-template<int NT,int Classes,int Entries,bool Signed=false>
+template<int NT,int Classes,int Entries,bool Signed=false,bool Full=false>
 __global__ __launch_bounds__(512,4) void glm53_gate_decode_nobarrier_v2_kernel(
     const opus::fp8_t* __restrict__ activations,
     const uint8_t* __restrict__ scales,
@@ -3547,11 +3547,21 @@ __global__ __launch_bounds__(512,4) void glm53_gate_decode_nobarrier_v2_kernel(
     __shared__ Storage shared;
     const int lane=threadIdx.x,wave=threadIdx.y;
     const int lane_row=lane%16,lane_group=lane/16;
-    // Only signed gates with at least four rows use leading
-    // shared blocks. The small grid keeps its original shared span.
-    const int leading=Signed && sh.tokens>=4 && sh.routed_blocks>0
+    // The full TP4 grid reserves one block per shared item before
+    // the routed blocks. No block needs to visit a second expert.
+    static_assert(!Full || (Signed && NT==16 && Entries==64));
+    const int leading=(Full || (Signed && sh.tokens>=4)) && sh.routed_blocks>0
         ? static_cast<int>(gridDim.x)-sh.routed_blocks : 0;
     const int routed_id=static_cast<int>(blockIdx.x)-leading;
+    if constexpr(Full)
+    {
+        if(routed_id<0)
+        {
+            glm53_shared_gate_item<NT,2>(sh,activations,scales,int(blockIdx.x),&shared.partial[0][0][0][0]);
+            return;
+        }
+    }
+    else
     {
         const int2 span=leading ? make_int2(static_cast<int>(blockIdx.x),static_cast<int>(gridDim.x))
                                 : glm53_shared_span(sh);
@@ -3566,7 +3576,7 @@ __global__ __launch_bounds__(512,4) void glm53_gate_decode_nobarrier_v2_kernel(
     const int per=(total+7)/8,tall=total%8==0?8:total%8;
     const int first=xcd<tall?xcd*per:tall*per+(xcd-tall)*(per-1);
     const int length=xcd<tall?per:per-1;
-    for(int local=rank;local<length;local+=ranks)
+    for(int local=rank;local<length;local+=(Full?length:ranks))
     {
         const int index=first+local;
         const int task=index/NT,n_tile=index%NT;
@@ -4047,7 +4057,9 @@ void iq2r_glm53_gate_out(const aiter_tensor_t& activations,
         glm53_shared_args(shared_gate, shared_gate_scales, none, none, none, shared_act, tp4 ? 512 : 256, tokens);
     AITER_CHECK(!prefill || sh.gate == nullptr, "GLM-5.3 IQ2R shared expert runs with the decode gate only");
     HipDeviceGuard device_guard(data.device_id);
+    const bool full_grid = signed_lookup && !prefill && tokens >= 4;
     const auto launch =
+        full_grid && tp4 ? glm53_gate_decode_nobarrier_v2_kernel<16, C, 64, true, true> :
         signed_lookup
             ? (prefill ? (tp4 ? glm53_gate_prefill_kernel<4, 8, 1, 6, 16, C, 64, true>
                               : glm53_gate_prefill_kernel<4, 8, 4, 2, 8, C, 64, true>)
@@ -4070,7 +4082,6 @@ void iq2r_glm53_gate_out(const aiter_tensor_t& activations,
     // Allow one partial task per expert plus all complete tasks, with
     // 16 rows in decode and 64 in prefill. TP4 prefill covers the 16
     // gate quads with four waves per block, i.e. four blocks per task.
-    const bool full_grid = signed_lookup && !prefill && tokens >= 4;
     const int routed_blocks = full_grid
         ? (tp4 ? 16 : 8) * std::min(8 * tokens, kGlm53Experts + (8 * tokens + 15) / 16)
         : (signed_lookup && prefill && tp4)
