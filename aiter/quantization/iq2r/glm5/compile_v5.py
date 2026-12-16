@@ -21,16 +21,18 @@ HIP_VISIBLE_DEVICES and split the layers with --worker/--num-workers):
         --base-dir $V4 --hessian-dir $H --down-hessian-dir $HD --encode-dir $ENC \\
         --worker $i --num-workers 8
     python3 -m aiter.quantization.iq2r.glm5.compile_v5 pack --encode-dir $ENC \\
-        --base-dir $V4 --output-dir $OUT --worker $i --num-workers 8
+        --output-dir $OUT --worker $i --num-workers 8
     python3 -m aiter.quantization.iq2r.glm5.compile_v5 setup --base-dir $V4 --output-dir $OUT
 
 ``encode`` writes one compact file per layer, ENC/layer-LLLL.safetensors:
 {gu,dn}_book [256, 64, 4] u8 (E4M3), _idx [256, N, K/4] u8, _sgn [256, N, K/8]
 u8 (even parity per byte), _lev [256, N, K/32] u8, _d [256, N, K/256] u8
 (E8M0), _g [256, 2] f32. ``pack`` turns each into the packed v5 layer files;
-``setup`` links the base's non-expert files and writes config.json with the v5
-layout. ``verify`` re-encodes a few experts of one layer and compares them with
-an existing encode file, tensor by tensor.
+``setup`` links (or copies across filesystems) the base's non-expert files,
+writes config.json with the v5 layout, and recomputes ``total_size`` in
+``model.safetensors.index.json`` when all shards are present (run ``setup``
+after ``pack``). ``verify`` re-encodes a few experts of one layer and compares
+them with an existing encode file, tensor by tensor.
 """
 
 from __future__ import annotations
@@ -78,7 +80,8 @@ class _Source:
 
     def __init__(self, model_dir: Path, device: str):
         self.dir = model_dir
-        self.map = json.load(open(model_dir / "model.safetensors.index.json"))["weight_map"]
+        with open(model_dir / "model.safetensors.index.json") as f:
+            self.map = json.load(f)["weight_map"]
         self.files: dict[str, object] = {}
         self.device = device
 
@@ -129,7 +132,10 @@ def _encode_expert(src, base, u_gu, inv_gu, hdown, layer, expert, device):
     _, _, lev0_d, _, d0_d, _ = V.iq2r_v2_read(
         c_dn_d[expert], c_dn_a[expert], HIDDEN, INTERMEDIATE, LEVELS, codebook_entries=BASE_ENTRIES
     )
-    u_dn, inv_dn = ldlq_factor_4(hdown[expert].to(device).float())
+    h_dn = hdown[expert].to(device).float()
+    if float(h_dn.diagonal().mean()) <= 0:
+        h_dn = torch.eye(INTERMEDIATE, device=device, dtype=torch.float32)
+    u_dn, inv_dn = ldlq_factor_4(h_dn)
     book_d, (idx_d, neg_d, lev_d, rec_d) = encode_split4d(
         w_dn, d0_d, lev0_d, u_dn, inv_dn, seed=layer * 1000 + expert + 500
     )
@@ -160,7 +166,7 @@ def encode(args) -> None:
             continue
         t0 = time.time()
         u_gu, inv_gu = _gate_up_factor(args.hessian_dir, layer, device)
-        hdown = torch.load(args.down_hessian_dir / f"hdown-L{layer}.pt", map_location="cpu", weights_only=False)["H"]
+        hdown = torch.load(args.down_hessian_dir / f"hdown-L{layer}.pt", map_location="cpu", weights_only=True)["H"]
         base = _base_records(args.base_dir, layer, device)
         rows = [_encode_expert(src, base, u_gu, inv_gu, hdown, layer, e, device) for e in range(EXPERTS)]
         tensors = {k: torch.stack([r[k] for r in rows]) for k in rows[0]}
@@ -176,7 +182,7 @@ def verify(args) -> None:
     src = _Source(args.model_dir, device)
     layer = args.layer
     u_gu, inv_gu = _gate_up_factor(args.hessian_dir, layer, device)
-    hdown = torch.load(args.down_hessian_dir / f"hdown-L{layer}.pt", map_location="cpu", weights_only=False)["H"]
+    hdown = torch.load(args.down_hessian_dir / f"hdown-L{layer}.pt", map_location="cpu", weights_only=True)["H"]
     base = _base_records(args.base_dir, layer, device)
     bad = 0
     with safe_open(args.reference, "pt", device="cpu") as f:
@@ -194,29 +200,49 @@ def verify(args) -> None:
 
 
 def setup(args) -> None:
-    """Link the base checkpoint's non-expert files and write the v5 config.json."""
-    out = args.output_dir
+    """Link (or copy) the base checkpoint's non-expert files and write the v5 config.json."""
+    base = args.base_dir.resolve()
+    out = args.output_dir.resolve()
+    if out == base or base in out.parents or out in base.parents:
+        raise ValueError(f"output_dir {out} and base_dir {base} must not be the same or nested")
     out.mkdir(parents=True, exist_ok=True)
-    for path in args.base_dir.iterdir():
+    for path in base.iterdir():
         if path.name.startswith("iq2r-layer-") or not path.is_file():
             continue
         dst = out / path.name
         if path.name == "config.json":
-            cfg = json.load(open(path))
+            with open(path) as f:
+                cfg = json.load(f)
             cfg["quantization_config"]["iq2r_layout"] = LAYOUT
             cfg["quantization_config"]["iq2r_format"] = FORMAT
-            json.dump(cfg, open(dst, "w"), indent=2)
+            CP._atomic_write_json(dst, cfg)
+        elif path.name == "model.safetensors.index.json":
+            with open(path) as f:
+                index = json.load(f)
+            shards = set(index.get("weight_map", {}).values())
+            if shards and all((out / s).is_file() or (not s.startswith("iq2r-layer-") and (base / s).is_file()) for s in shards):
+                # Recompute total_size once all packed v5 layer files are present in output_dir.
+                if all((out / s).is_file() for s in shards if s.startswith("iq2r-layer-")):
+                    total = sum(
+                        sum(CP._tensor_bytes(out / s if (out / s).is_file() else base / s).values())
+                        for s in shards
+                    )
+                    index.setdefault("metadata", {})["total_size"] = total
+            CP._atomic_write_json(dst, index)
         else:
             if dst.exists():
                 dst.unlink()
             if path.suffix == ".safetensors":
-                os.link(path, dst)
+                try:
+                    os.link(path, dst)
+                except OSError:
+                    shutil.copy2(path, dst)
             else:
                 shutil.copy2(path, dst)
 
 
 def pack(args) -> None:
-    device = "cuda:0"
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
     tile_n = torch.tensor([128], dtype=torch.int32)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for layer in _my_layers(args):
@@ -226,10 +252,20 @@ def pack(args) -> None:
                     *(f.get_tensor(f"{prefix}_{k}").to(device) for k in _KEYS), gate=gate, check_parity=True
                 )
                 keys = CP.iq2r_compiled_tensor_keys(layer, projection)
+                dst = args.output_dir / f"iq2r-layer-{layer:04d}-{part}.safetensors"
+                tmp = dst.with_suffix(".safetensors.tmp")
                 save_file(
                     {keys["data"]: data.cpu(), keys["auxiliary"]: aux.cpu(), keys["tile_n"]: tile_n},
-                    args.output_dir / f"iq2r-layer-{layer:04d}-{part}.safetensors",
+                    tmp,
+                    metadata={
+                        "format": "pt",
+                        "iq2r_format": FORMAT,
+                        "iq2r_layout": LAYOUT,
+                        "iq2r_layer": str(layer),
+                        "iq2r_projection": projection,
+                    },
                 )
+                os.replace(tmp, dst)
         _log(f"L{layer} packed")
 
 
@@ -260,6 +296,17 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     {"encode": encode, "verify": verify, "pack": pack, "setup": setup}[args.cmd](args)
     return 0
+
+
+__all__ = [
+    "FORMAT",
+    "LAYOUT",
+    "encode",
+    "main",
+    "pack",
+    "setup",
+    "verify",
+]
 
 
 if __name__ == "__main__":

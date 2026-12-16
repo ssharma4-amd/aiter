@@ -1,168 +1,298 @@
 # GLM-5.3 IQ2R-v5: Split 4-D 6-bit codebook with 7-bit parity signs
 
-IQ2R-v5 encodes the 256 routed experts of MoE layers 3-77 at 2.53 bits per
-weight, against 2.41 for IQ2R-v3. Each matrix has a 64-entry codebook of
-4-weight vectors, 512 bytes per matrix. The scales stay IQ2R-v2's c4e4q:
-an E8M0 `d` per 256 weights, a 4-bit level per 32, four pre-scaled codebook
-copies, and FP32 gains. The shared expert, attention and the MTP layer keep
-their block-FP8 weights.
+IQ2R-v5 is the latest 2-bit format for GLM-5.3's routed MoE experts (layers
+3-77, 256 experts, top-8, hidden 6144, intermediate 2048). It encodes the
+routed experts at **2.53 bits per weight** (against 2.28 for IQ2R-v2 in
+`docs/iq2r_glm53.md` and 2.41 for IQ2R-v3 in `docs/iq2r_glm53_v3.md`). Each
+expert matrix has a 64-entry codebook of 4-weight vectors (512 bytes per
+matrix). The scales keep IQ2R-v2's `c4e4q` layout: an E8M0 `d` per 256 weights,
+a 4-bit level per 32, four pre-scaled codebook copies, and FP32 output gains.
+The shared expert, attention, dense layers and MTP layer keep their original
+128 x 128 block-FP8 weights.
 
 ## Format
 
 Per weight:
 
 | field | bits per weight |
-|---|---|
-| index: 6 bits per 4-weight vector | 1.5 |
+|---|---:|
+| index: 6 bits per 4-weight vector | 1.500 |
 | signs: 7 stored bits per 8 weights | 0.875 |
 | level: 4 bits per 32 weights | 0.125 |
 | `d`: 8 bits per 256 weights | 0.031 |
-| total | 2.53 |
+| **total** | **2.531** |
 
-The codebook and the gains add a constant per matrix.
+The 64 x 4 E4M3 codebook (512 B) and FP32 gains (8 B) add a negligible constant
+per matrix (~2.535 b/w overall, ~229 GB for all 75 MoE layers' routed experts).
 
-Every sign byte (8 consecutive weights along K) holds an even number of
-negative weights. Bit 7 is therefore the parity of bits 0-6, and only bits
-0-6 are stored. The decoder rebuilds bit 7 and is otherwise the IQ2R-v2
-decode:
+Every sign byte (8 consecutive weights along K, i.e. two 4-weight vectors) must
+hold an even number of negative weights. Bit 7 is therefore the XOR parity of
+bits 0-6, and only bits 0-6 are stored. The decoder rebuilds bit 7 from parity
+and is otherwise the IQ2R-v2 decode:
 
 ```
 copies[c] = E4M3(book * 2^(c/4))                        c = level % 4
 w = copies[level % 4][index] * 2^(d - 127 + level // 4) * sign * gain
 ```
 
-gate_up is the interleaved matrix (gate row, up row, ...), with one gain for
-the gate rows and one for the up rows. Layout `glm53-packed-v5`, format
-`iq2r-64x4-parity7-c4e4q-e8m0d256-native-v5`. `aiter/ops/iq2r_v5.py` packs and
-slices the records for TP4 and TP8. `aiter/ops/iq2r_v5_lookup.py` is the
-size-preserving signed gate layout that ATOM applies after slicing.
+`gate_up` is the interleaved matrix `(gate0, up0, gate1, up1, ...)`, with one
+gain for even (gate) rows and one for odd (up) rows. Layout `glm53-packed-v5`,
+format `iq2r-64x4-parity7-c4e4q-e8m0d256-native-v5`. `aiter/ops/iq2r_v5.py`
+packs, unpacks, materializes and slices records for TP4 and TP8.
+`aiter/ops/iq2r_v5_lookup.py` is the size-preserving signed gate/down lookup
+layout that ATOM can apply after TP slicing.
 
 ## Recipe (R3)
 
-`aiter/quantization/iq2r/glm5/split4d.py`, per matrix:
+Implemented in `aiter/quantization/iq2r/glm5/split4d.py`, per expert matrix:
 
-1. **Seed.** k-means on the 4-vectors, normalised by the base encoding's
-   scales. The base is a 1,024-entry IQ2R-v2 encoding built with the v4 steps
-   on gate/up and on down.
-2. **LDLQ sweep.** Uses the exact 4 x 4 block inverses of the damped
-   (1.0 x mean diagonal) inverse Hessian. Each 32-weight group takes the
-   cheapest of its 16 levels.
-3. **Parity.** Each pair of 4-vectors (one sign byte) takes the cheaper of two
-   paths:
-   - half 0 natural, half 1 forced to half 0's parity;
-   - both halves forced to the other parity.
+1. **Seed.** 5 rounds of k-means on 4-weight magnitude vectors (up to 131,072
+   sampled vectors), normalized by the base encoding's scales (`d` and initial
+   group levels from a 1,024-entry IQ2R-v2 checkpoint compiled with the v4 LDLQ
+   steps on both gate/up and down).
+2. **LDLQ sweep with level choice.** Uses the upper Cholesky factor `U` of
+   `(H + 1.0 * mean(diag(H)) * I)^-1` and the exact 4 x 4 diagonal block
+   inverses of `U`. Each 32-weight group evaluates all 16 levels and picks the
+   one with lowest local LDLQ cost.
+3. **7-bit parity constraint.** Within each 32-weight group, each pair of
+   4-vectors (one sign byte) takes the lower-cost of two paths:
+   - path A: half 0 keeps its natural signs (parity `p`), half 1 is forced to
+     parity `p`;
+   - path B: both halves are forced to parity `1 - p`.
 
-   "Forced" flips one of the 2 smallest-|target| coordinates and re-picks the
-   codeword.
-4. **Codebook refit.** Up to 3 re-fits of the codebook on the moved LDLQ
-   targets, weighted by the local metric. A round is kept only if the total
-   LDLQ cost drops.
-5. **Gains.** Fitted with `<W, g * Wq> / <W, W> = 0.98`.
+   "Forced" keeps natural signs if their parity already matches, otherwise
+   tries flipping one of the `FLIP_K = 2` smallest-`|target|` coordinates and
+   re-picks the codeword for each candidate. Half 1 always sees the LDLQ error
+   feedback from half 0.
+4. **Codebook refit.** Up to 3 rounds of float64-accumulated, local-metric-
+   weighted codebook refits on the moved LDLQ targets (flipped coordinates
+   contribute `-|target|`). A round is kept only if total LDLQ cost drops.
+5. **Output gains.** Fitted with `<W, g * Wq> / <W, W> = 0.98` (separately for
+   gate and up rows on `gate_up`; one gain on `down`).
 
-The Hessians:
-- gate/up uses the layer Hessian from `calibrate --hessian-dir`:
-  `H_all / tr + H_decision / tr`;
-- down uses each expert's router-weighted down-input Hessian, normalised to
-  mean diagonal 1.
+Hessians:
+- `gate_up`: per-layer MoE input Hessian from `calibrate --hessian-dir`:
+  `H = H_all / tr(H_all) + H_decision / tr(H_decision)`.
+- `down`: per-expert router-weighted down-input Hessian from
+  `calibrate --down-hessian-dir`:
+  `H_e = sum_t r_t^2 a_t a_t^T / sum_t r_t^2` where `a_t = SiLU(W_g x_t) * (W_u x_t)`,
+  normalized to mean diagonal 1 (identity fallback if an expert has zero hits).
 
-Without the parity step (`ldlq_level_sweep_4d`) the same recipe gives the
-2.66 b/w variant (R1).
+Running `encode_split4d(..., parity=False)` uses the same recipe without step 3
+(unconstrained 8-bit signs, 2.66 b/w, variant R1).
 
-## Building the checkpoint
+## Building the corpora
 
+`calibrate.py` takes UTF-8 JSONL files (one JSON object per line with `"text"`,
+plus `"kind"` and `"id"` where noted; plain lines also work). It does **not**
+apply a chat template and adds no special tokens. Every conversational row must
+already be rendered with the model's serving `chat_template.jinja` (role tags
+and `<think>...</think>` included), with replies generated by the **FP8
+source checkpoint** (temperature 1.0, top_p 0.95) so captured activations match
+serving. Each row is fed as its own sequence, truncated to 16,384 tokens.
+
+**Evaluation hygiene:** exclude every prompt, repository instance or problem
+from any benchmark you will evaluate on (SWE-bench Verified Mini / Lite,
+Terminal-Bench 2, AIME, GPQA).
+
+### 1. Calibration corpus (`calib.jsonl` -> importance + `H_all`)
+
+A general mix of ~160 conversations (~250-300K tokens), large enough that most
+of the 19,200 routed experts receive at least 256 routed tokens (experts below
+256 fall back to column weight energy). `docs/iq2r_glm53.md` ("Building a
+comparable corpus") gives the full prompt sources and per-turn token budgets:
+
+| kind | share | rows | source (non-eval) |
+|---|---:|---:|---|
+| agent | ~25% | ~10 | mini-swe-agent SWE trajectories + terminal-agent sessions (first 8,192 tokens each) |
+| chat | ~20% | ~48 | 24 topics x 2 turns, half thinking on / half thinking off |
+| reasoning | ~19% | ~16 | MATH-500 level 4-5 + SuperGPQA hard (`train`), thinking on |
+| code | ~12% | ~32 | Python stdlib explain / review / test / refactor + multi-language coding |
+| multilingual | ~10% | ~40 | 5 tasks each across 8-10 languages (zh, es, fr, de, ja, ko, hi, ar, ...) |
+| long context | ~9% | ~2 | long WikiText-2 train document and full stdlib module Q&A |
+| prose | ~6% | ~16 | WikiText-2 train windows (1,024 tokens each, no chat template) |
+
+### 2. Decision corpus (`decision.jsonl` -> `H_decision`)
+
+Used with `calibrate --hessian-dir --decision-text-file`. It captures `H_decision`
+at scored positions where FP8's top-1 next token is a decision token: end-of-turn
+(`<|endoftext|>`, `<|user|>`, `<|observation|>`), `</think>` or `<tool_call>`.
+A single-workload decision corpus does not protect other workloads, so the
+corpus must span all conversational kinds.
+
+Build rules:
+- **Match the calibration corpus's category shares** across 8 kinds (prose is
+  omitted because it has no replies and therefore no decision moments),
+  targeting **1.0-1.5M tokens** (~250-300 windows).
+- **Complete replies only:** give a large enough `max_tokens` budget (12,000-
+  16,000) for full thinking + answer, and **drop any reply cut off by
+  `max_tokens`** so every kept row contains genuine `</think>` and end-of-turn
+  transitions.
+- **Template rendering:** keep `<think>...</think>` on the final assistant turn
+  (earlier turns omit reasoning as in serving) and append the trailing
+  `<|user|>` role token after the final reply so end-of-turn is scored.
+- **JSONL schema:** `{"kind": "<kind>", "id": "<unique-id>", "text": "<rendered>"}`.
+  `calibrate.py` groups rows by `"kind"`, computes one trace-normalized Hessian
+  per kind, and averages them weighted by each kind's token share in the corpus.
+
+| `kind` | target share | prompt source (non-eval) | budget |
+|---|---:|---|---:|
+| `chat` | ~21% | UltraChat-200k (`train_sft`) first turn + follow-up turn | 12,000 |
+| `swe_agent` | ~13% | FP8 mini-swe-agent trajectories on SWE instances outside eval | agent harness |
+| `terminal_agent` | ~13% | FP8 terminus-2 sessions on non-TB2 coding/terminal tasks | agent harness |
+| `code` | ~13% | Python stdlib functions + Magicoder-OSS-Instruct (`train`) | 12,000 |
+| `science_reasoning` | ~10% | SuperGPQA (`train`, `difficulty == "hard"`) | 16,000 |
+| `multilingual` | ~10% | Aya dataset (`train`) across 10 languages (`zho, spa, fra, deu, jpn, kor, hin, arb, por, rus`) | 12,000 |
+| `math_reasoning` | ~10% | FP8 reasoning traces on MATH-500 level 4-5 | 16,000 |
+| `long_context` | ~10% | WikiText-2 train passages (~45K chars) and large stdlib modules with Q&A | 12,000 |
+
+### 3. Down-Hessian corpus (`down_calib.jsonl` -> per-expert `hdown-L{L}.pt`)
+
+Concatenate `calib.jsonl` and `decision.jsonl` after filtering out any document
+that overlaps evaluation benchmarks. Because each of the 256 experts receives
+only ~8/256 (~3%) of tokens, `calibrate --down-hessian-dir` accumulates over
+**every token** of every row (up to 16,384 tokens per row, no 1M token cap by
+default), giving well-conditioned 2,048 x 2,048 down-input Hessians per expert.
+
+## Building the checkpoint end to end
+
+All stages run from `aiter.quantization.iq2r.glm5`. Select GPUs with
+`HIP_VISIBLE_DEVICES`.
+
+```bash
+# 1-3. Calibration importance, gate/up layer Hessians, and per-expert down Hessians
+#      (runs prefill-only in Transformers across all visible GPUs, ~4.3 GB/layer
+#      for down Hessians; pass --down-hessian-layers 3-39 / 40-77 on smaller hosts)
+python3 -m aiter.quantization.iq2r.glm5.calibrate \
+    --model-dir "$FP8" \
+    --text-file calib.jsonl \
+    --output calibration.pt \
+    --decision-text-file decision.jsonl \
+    --hessian-dir "$H_GU" \
+    --down-hessian-dir "$H_DOWN" \
+    --down-hessian-text-file down_calib.jsonl
+
+# 4. Build the 1,024-entry v4 base checkpoint (supplies initial d and seed levels;
+#    run layer slices in parallel across GPUs, then one final pass without --layers)
+HIP_VISIBLE_DEVICES=$i python3 -m aiter.quantization.iq2r.glm5.compile \
+    --model-dir "$FP8" --output-dir "$V4_BASE" \
+    --calibration-cache calibration.pt --codebook-entries 1024 \
+    --ldlq --ldlq-recipe v4 --hessian-dir "$H_GU" --down-hessian-dir "$H_DOWN" \
+    --layers "$LAYER_SLICE"
+python3 -m aiter.quantization.iq2r.glm5.compile \
+    --model-dir "$FP8" --output-dir "$V4_BASE" \
+    --calibration-cache calibration.pt --codebook-entries 1024 \
+    --ldlq --ldlq-recipe v4 --hessian-dir "$H_GU" --down-hessian-dir "$H_DOWN"
+
+# 5. Encode all 75 MoE layers with Split 4-D 6-bit + 7-bit parity (one process/GPU)
+HIP_VISIBLE_DEVICES=$i python3 -m aiter.quantization.iq2r.glm5.compile_v5 encode \
+    --model-dir "$FP8" --base-dir "$V4_BASE" \
+    --hessian-dir "$H_GU" --down-hessian-dir "$H_DOWN" \
+    --encode-dir "$ENC" --worker "$i" --num-workers 8
+
+# 6. Pack into glm53-packed-v5 layer files and write checkpoint metadata
+HIP_VISIBLE_DEVICES=$i python3 -m aiter.quantization.iq2r.glm5.compile_v5 pack \
+    --encode-dir "$ENC" --output-dir "$OUT_V5" --worker "$i" --num-workers 8
+python3 -m aiter.quantization.iq2r.glm5.compile_v5 setup \
+    --base-dir "$V4_BASE" --output-dir "$OUT_V5"
 ```
-# one process per GPU; select it with HIP_VISIBLE_DEVICES
-python3 -m aiter.quantization.iq2r.glm5.compile_v5 encode --model-dir $FP8 \
-    --base-dir $V4 --hessian-dir $H --down-hessian-dir $HD --encode-dir $ENC \
-    --worker $i --num-workers 8
-python3 -m aiter.quantization.iq2r.glm5.compile_v5 pack --encode-dir $ENC \
-    --output-dir $OUT --worker $i --num-workers 8
-python3 -m aiter.quantization.iq2r.glm5.compile_v5 setup --base-dir $V4 --output-dir $OUT
+
+Verify an encode against a reference layer file:
+
+```bash
+HIP_VISIBLE_DEVICES=0 python3 -m aiter.quantization.iq2r.glm5.compile_v5 verify \
+    --model-dir "$FP8" --base-dir "$V4_BASE" \
+    --hessian-dir "$H_GU" --down-hessian-dir "$H_DOWN" \
+    --layer 40 --experts 0,77,200 --reference "$ENC/layer-0040.safetensors"
 ```
 
-`compile_v5 verify --layer L --experts ... --reference ENC/layer-LLLL.safetensors`
-re-encodes experts and compares every tensor. Checked on layer 40, experts
-0/77/200: the shipped v5 encode is reproduced bit for bit (12/12 tensors).
+Checked on layer 40, experts 0/77/200: `compile_v5` reproduces the shipped R3
+encode bit for bit (12/12 tensors).
 
-The base checkpoint (`--base-dir`) comes from
-`compile --ldlq --ldlq-recipe v4 --codebook-entries 1024 --hessian-dir H --down-hessian-dir HD`.
-The down Hessians come from `calibrate --down-hessian-dir`.
-
-The base cannot be rebuilt bit for bit: the IQ2R-v2 codebook learner
-(`iq2r_v2_learn_codebook`) gives a slightly different codebook and `d` on each
-GPU run. On layer 40, about 10% of the `d` values differ between two runs, and
-the gains agree to about 1e-4. So `compile_v5` is exact given a base, but a
-rebuilt base is equivalent rather than identical.
+**Reproducibility note on stage 4 (`$V4_BASE`).** `iq2r_v2_learn_codebook` is
+not deterministic run to run on GPU: two runs on the same inputs differ on ~10%
+of `d` entries while output gains agree to ~1e-4. Thus `compile_v5` is bit-exact
+given a base checkpoint, while a freshly rebuilt base is equivalent rather than
+byte-identical.
 
 ## Serving (ATOM)
 
-The checkpoint's `iq2r_layout: glm53-packed-v5` selects the v5 path. The
-shared expert runs inside the IQ2R decode launches as route slot 8, from its
-original 128 x 128 block-FP8 weights. This is `ATOM_IQ2R_SHARED_BLOCK_FP8=1`,
-the default; 0 selects the earlier MXFP8 re-quantization.
-`ATOM_IQ2R_FUSE_SHARED=0` runs the shared expert as a separate block-FP8 MLP
-instead.
+ATOM selects the v5 path automatically from `config.json` (`"iq2r_layout": "glm53-packed-v5"`):
 
-Opt-in layouts and schedules:
+```bash
+python3 -m atom.entrypoints.openai_server \
+    --model "$OUT_V5" --served-model-name zai-org/GLM-5.3 \
+    --chat-template "$OUT_V5/chat_template.jinja" \
+    --tensor-parallel-size 4 --max-model-len 262144 --kv_cache_dtype fp8 \
+    --online_quant_config '{"global_quant_config":"ptpc_fp8","exclude_layer":["lm_head","model.embed_tokens","*.mlp.gate","*.mlp.experts","*.mlp.shared_experts*"]}' \
+    --max-num-seqs 256 --max-num-batched-tokens 16384 \
+    --cudagraph-capture-sizes "[1,2,4,8,16,32,64,128,256]" \
+    --gpu-memory-utilization 0.9
+```
 
-| variable | what it does | applies to |
-|---|---|---|
-| `ATOM_IQ2R_V5_SIGNED_GATE=1` | signed gate layout | TP4 and TP8 |
-| `ATOM_IQ2R_V5_SIGNED_DOWN=1` | signed down layout | TP4 |
-| `ATOM_IQ2R_V5_PREFILL_SHARED_ADD=1` | shared output added in the final reduction (BF16) | TP4 prefill |
-| `ATOM_IQ2R_V5_PREFILL_OVERLAP=1` | shared MLP overlaps the routed gate in long prefill | TP4 prefill |
+Environment switches (all 8 are folded into ATOM's `torch.compile` cache key so
+different flag sets never share a cached graph):
 
-The two signed layouts are bit-exact against the default. Prefill shared-add
-changes where the BF16 rounding happens.
+| variable | default | what it does | scope |
+|---|---:|---|---|
+| `ATOM_IQ2R_FUSE_SHARED` | `1` | fuse the shared expert into IQ2R decode launches (`0` = separate block-FP8 MLP) | TP4, TP8 |
+| `ATOM_IQ2R_SHARED_BLOCK_FP8` | `1` | keep original 128 x 128 block-FP8 shared weights in fused slot 8 (`0` = legacy MXFP8 re-quant) | TP4, TP8 |
+| `ATOM_IQ2R_V5_SIGNED_GATE` | `0` | size-preserving signed gate lookup after TP slicing | TP4, TP8 |
+| `ATOM_IQ2R_V5_SIGNED_DOWN` | `0` | size-preserving signed down lookup after TP slicing | TP4 |
+| `ATOM_IQ2R_V5_FUSED_ROUTER` | `0` | fused biased top-8 routing + decode route prep for small decode batches | pure TP |
+| `ATOM_IQ2R_V5_PREFILL_SHARED_ADD` | `0` | add shared-expert output in the final prefill reduction (BF16) | TP4 prefill |
+| `ATOM_IQ2R_V5_PREFILL_OVERLAP` | `0` | overlap separate shared MLP with routed gate in long prefill | TP4 prefill |
+| `ATOM_IQ2R_V5_COMM_OVERLAP` | `0` | overlap TP4 prefill reductions with router slices and permuted RMSNorm | TP4 prefill |
 
-`ATOM_IQ2R_V5_COMM_OVERLAP=1` (TP4 prefill: overlaps the reductions with router
-slices and a permuted RMSNorm). With ATOM 92970454 the slices use the full
-request's FP8 gate dispatch and are probed on every rank before overlapping.
-With all the switches above on, 8K, 16K and 32K first-request outputs are
-byte-identical to the defaults.
-
-ATOM keys its torch.compile cache by the effective IQ2R switches (35873a9e);
-before that, a server could load a graph compiled for other switch settings.
+`ATOM_IQ2R_V5_SIGNED_GATE`, `ATOM_IQ2R_V5_SIGNED_DOWN` and
+`ATOM_IQ2R_V5_FUSED_ROUTER` are bit-exact against defaults. With ATOM
+`92970454d` (full-request FP8 gate dispatch on overlap slices + per-rank
+probes), all opt-ins enabled together produce 8K/16K/32K first-request outputs
+byte-identical to defaults.
 
 ## Correctness
 
-- `op_tests/test_iq2r_v5_format.py`: pack/unpack round trip, parity rejection,
-  decode equal to `split4d.materialize_split4d`, TP4/TP8 slicing.
+- `op_tests/test_iq2r_v5_format.py`: sizes/bpw, parity rejection, unconditional
+  synthetic pack/unpack round-trip, bit-exact materialize vs
+  `split4d.materialize_split4d`, and TP4/TP8 slicing commutativity (plus
+  optional full 75-layer checks when `IQ2R_V5_ENCODE_DIR` is set).
+- `op_tests/test_iq2r_split4d.py`: parity sweep, 7-bit reconstruction,
+  `encode_split4d`, and `compile_v5` `pack`/`setup` unit tests.
 - `op_tests/test_iq2r_v5_lookup.py`, `op_tests/test_iq2r_v5_shared.py`: signed
-  layouts and the block-FP8 shared expert.
-- `op_tests/test_iq2r_split4d.py`: parity, 7-bit reconstruction, records decode
-  to the encoder's output.
-- Complete MoE outputs (layers 10/40/70, TP4/TP8, M = 1-512) are bit-identical
-  to the first v5 kernel build with the block-FP8 shared expert.
+  lookup layouts and in-kernel block-FP8 shared expert.
+- `op_tests/test_iq2r_glm5_calibrate.py`, `op_tests/test_iq2r_glm5_compile.py`,
+  `op_tests/test_iq2r_ldlq.py`, `op_tests/test_iq2r_glm53.py`: calibration
+  (including down Hessians), v4/v5 compilation, LDLQ and gfx950 MoE kernels.
+- Complete MoE outputs on real layers 10/40/70 (TP4 and TP8, `M = 1..512`, both
+  routed-only and fused block-FP8 shared expert) are bit-identical across
+  optimizations.
 
 ## Results (MI350X, TP4 unless noted)
 
-Memory, with `--gpu-memory-utilization 0.9`, same build:
+Memory with `--gpu-memory-utilization 0.9` on the same build:
 
 | | v5 | MXFP4 A4W4 |
-|---|---|---|
-| KV cache available per GPU | 176.45 GB | 139.70 GB |
+|---|---:|---:|
+| KV cache available per GPU | **176.45 GB** | 139.70 GB |
 
-That is 1.26x MXFP4's capacity.
+That is **1.26x** MXFP4's KV capacity (+36.8 GB/GPU).
 
-Mean TPOT relative to native MXFP4 A4W4, same session, 1,024/1,024 tokens:
+Mean TPOT relative to native MXFP4 A4W4, same session, 1,024/1,024:
 
 | concurrency | TP4 v5 vs MXFP4 TPOT | TP8 v5 vs MXFP4 TPOT |
-|---|---|---|
+|---|---:|---:|
 | 1-4 | 3-7% faster | 1-7% faster |
 | 8-64 | -4% to +4% | -2% to +1% |
 | 128 | +0.4% | +1.7% |
 | 256 | +4.9% | +2.1% |
 
-Single-request prefill at 8K and 32K tokens is 13-17% slower than MXFP4. v5
-runs FP8 x FP8 MFMA where MXFP4 runs FP4 x FP4.
+Single-request prefill at 8K and 32K is 13-17% slower than MXFP4 with default
+settings (FP8 x FP8 MFMA vs FP4 x FP4 MFMA).
 
-Accuracy against native MXFP4 A4W4 is within run-to-run noise:
+Accuracy against MXFP4 is within run-to-run noise:
 
-| benchmark | v5 | MXFP4 A4W4 | paired test |
-|---|---|---|---|
-| Terminal-Bench 2, 89 tasks, 1 attempt | 58 | 61 | McNemar p = 0.58 |
-| SWE-bench Verified Mini, 50 tasks x 2 runs | 75 | 77 | p = 0.69 |
-| AIME 2024+2025, 60 problems x 2 passes x 2 runs (first native build) | 226/240 | 224/240 | |
-
-The SWE-bench and AIME MXFP4 runs are weight-only MXFP4.
+| benchmark | v5 | MXFP4 | paired test |
+|---|---:|---:|---|
+| Terminal-Bench 2 (89 tasks, 1 attempt; native MXFP4 A4W4) | 58/89 | 61/89 | McNemar p = 0.58 |
+| SWE-bench Verified Mini (50 tasks x 2 runs; weight-only MXFP4) | 75/100 | 77/100 | McNemar p = 0.69 |
+| AIME 2024+2025 (60 problems x 2 passes x 2 runs; first native build, weight-only MXFP4) | 226/240 | 224/240 | — |

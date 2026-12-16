@@ -582,13 +582,7 @@ def test_merged_hessians_weight_trace_normalized_kinds():
             assert abs(float(h.double().trace()) - 1.0) < 1e-5
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 def test_down_hessian_accumulator_matches_direct_sum(tmp_path):
-    from types import SimpleNamespace
-
     from aiter.quantization.iq2r.glm5.calibrate import (
         DownHessianAccumulator,
         down_hessian_file,
@@ -621,3 +615,39 @@ def test_down_hessian_accumulator_matches_direct_sum(tmp_path):
             assert torch.allclose(got, h, rtol=2e-3, atol=1e-4)
             assert float(payload["H"][expert].float().diagonal().mean()) == pytest.approx(1.0, rel=1e-3)
             assert int(payload["n"][expert]) == n
+
+
+def test_down_hessian_accumulator_layer_subset_and_report_merge(tmp_path):
+    from aiter.quantization.iq2r.glm5.calibrate import (
+        DownHessianAccumulator,
+        down_hessian_file,
+        routed_target,
+    )
+
+    config = SimpleNamespace(
+        first_k_dense_replace=1, num_hidden_layers=3, num_local_experts=2, moe_intermediate_size=8
+    )
+    torch.manual_seed(1)
+    for layer in (1, 2):
+        acc = DownHessianAccumulator(config, layers=[layer])
+        for other in (1, 2):
+            for expert in range(2):
+                acc.observe(routed_target(other, "down"), expert, torch.randn(4, 8), torch.rand(4))
+        assert list(acc.sums) == [layer]
+        acc.save(tmp_path, {"pass": layer})
+    assert (tmp_path / down_hessian_file(1)).is_file()
+    assert (tmp_path / down_hessian_file(2)).is_file()
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert sorted(report["layers"]) == ["1", "2"]
+
+
+def test_cli_down_hessian_validation():
+    base = ["--model-dir", "m", "--text-file", "c.jsonl"]
+    with pytest.raises(SystemExit):
+        main([*base, "--output", "o.pt", "--down-hessian-layers", "3-5"])
+    with pytest.raises(SystemExit):
+        main([*base, "--output", "o.pt", "--decision-text-file", "d.jsonl"])
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

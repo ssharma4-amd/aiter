@@ -1,5 +1,7 @@
 # GLM-5.3 IQ2R-v2 MoE on gfx950
 
+> **Latest format:** see `docs/iq2r_glm53_v5.md` for IQ2R-v5 (Split 4-D 6-bit + 7-bit parity signs, 2.53 b/w, in-kernel block-FP8 shared expert) and `docs/iq2r_glm53_v3.md` for IQ2R-v3 (1,024-entry codebook + LDLQ). This document covers the IQ2R-v2 foundation and the calibration corpus recipe.
+
 `aiter/iq2r_glm53.py` runs the GLM-5.3 routed experts (256 experts, top-8, hidden 6144) from 2-bit IQ2R-v2
 weights on MI355X, at TP4 (`inter_dim` 512) and TP8 (`inter_dim` 256). The shared expert stays FP8 and runs as an
 ordinary MLP next to the MoE.

@@ -84,6 +84,7 @@ from .compile import (
     _CALIBRATION_FORMAT,
     _CALIBRATION_SCHEME,
     _CALIBRATION_VERSION,
+    _parse_layers,
 )
 
 _ROUTED_EXPERTS = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp\.experts$")
@@ -744,8 +745,18 @@ class DownHessianAccumulator:
     unforced down inputs.
     """
 
-    def __init__(self, config):
-        self.layers = range(config.first_k_dense_replace, config.num_hidden_layers)
+    def __init__(self, config, layers: list[int] | None = None):
+        all_layers = range(config.first_k_dense_replace, config.num_hidden_layers)
+        if layers is None:
+            self.layers = list(all_layers)
+        else:
+            invalid = [layer for layer in layers if layer not in all_layers]
+            if invalid or not layers:
+                raise ValueError(
+                    f"down-Hessian layers must be inside [{all_layers.start}, {all_layers.stop}); "
+                    f"invalid={invalid}"
+                )
+            self.layers = sorted(set(layers))
         self.experts = config.num_local_experts
         self.width = config.moe_intermediate_size
         self._layer_of = {routed_target(layer, "down"): layer for layer in self.layers}
@@ -772,7 +783,11 @@ class DownHessianAccumulator:
         its mean diagonal ("scale"), plus "w2" (sum r^2) and "n" (routed tokens)."""
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
-        report = {}
+        report_path = output_dir / "report.json"
+        existing_layers: dict[str, Any] = {}
+        if report_path.is_file():
+            existing_layers = json.loads(report_path.read_text()).get("layers", {})
+        report = dict(existing_layers)
         for layer in self.layers:
             h = self.sums.pop(layer, None)
             if h is None:
@@ -790,9 +805,14 @@ class DownHessianAccumulator:
             )
             del h
             n = self.tokens[layer]
-            report[layer] = {"routed_tokens_median": float(n.median()), "routed_tokens_min": float(n.min()),
-                             "normalized_max": top}
-        (output_dir / "report.json").write_text(json.dumps({**metadata, "layers": report}, indent=1))
+            report[str(layer)] = {
+                "routed_tokens_median": float(n.median()),
+                "routed_tokens_min": float(n.min()),
+                "normalized_max": top,
+            }
+        temporary = output_dir / ".report.json.tmp"
+        temporary.write_text(json.dumps({**metadata, "layers": report}, indent=1, sort_keys=True))
+        os.replace(temporary, report_path)
         return report
 
 
@@ -801,15 +821,17 @@ def capture_glm5_down_hessians(
     tokenizer,
     texts: list[str],
     *,
+    layers: list[int] | None = None,
     sequence_length: int = SEQUENCE_LENGTH,
     max_tokens: int = MAX_TOKENS,
     device: torch.device | str | None = None,
 ) -> tuple[DownHessianAccumulator, int]:
     """Accumulate every routed expert's down-input Hessian over all tokens of
-    ``texts``. Returns the accumulator and the tokens fed."""
+    ``texts``. ``layers`` optionally limits which MoE layers are accumulated
+    (4.3 GB GPU memory per layer). Returns the accumulator and tokens fed."""
 
     device = torch.device(device) if device is not None else model.device
-    accumulator = DownHessianAccumulator(model.config)
+    accumulator = DownHessianAccumulator(model.config, layers=layers)
     observer = GLM5CalibrationObserver(model, accumulator)
     fed = 0
     observer.install()
@@ -941,6 +963,7 @@ def calibrate_glm5(
     decision_text_file: str | os.PathLike[str] | None = None,
     down_hessian_dir: str | os.PathLike[str] | None = None,
     down_hessian_text_file: str | os.PathLike[str] | None = None,
+    down_hessian_layers: list[int] | None = None,
     down_hessian_max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Load the checkpoint, capture the corpus statistics and write the artifact
@@ -1053,6 +1076,7 @@ def calibrate_glm5(
             model,
             tokenizer,
             down_texts,
+            layers=down_hessian_layers,
             max_tokens=down_hessian_max_tokens or 1 << 62,
             device=_INPUT_DEVICE,
         )
@@ -1108,6 +1132,11 @@ def main(argv: list[str] | None = None) -> int:
         help="corpus for the down Hessians (default: --text-file); every token is used",
     )
     parser.add_argument(
+        "--down-hessian-layers",
+        type=_parse_layers,
+        help="optional MoE layer subset for down Hessians, e.g. 3-39 (4.3 GB GPU RAM per layer)",
+    )
+    parser.add_argument(
         "--down-hessian-max-tokens",
         type=int,
         default=0,
@@ -1116,6 +1145,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.output is None and args.hessian_dir is None and args.down_hessian_dir is None:
         parser.error("give --output, --hessian-dir and/or --down-hessian-dir")
+    if args.decision_text_file is not None and args.hessian_dir is None:
+        parser.error("--decision-text-file needs --hessian-dir")
+    if args.down_hessian_dir is None and (
+        args.down_hessian_text_file is not None
+        or args.down_hessian_layers is not None
+        or args.down_hessian_max_tokens
+    ):
+        parser.error("--down-hessian-* options need --down-hessian-dir")
     extra = {}
     if args.hessian_dir is not None:
         extra = {
@@ -1126,6 +1163,7 @@ def main(argv: list[str] | None = None) -> int:
         extra.update(
             down_hessian_dir=args.down_hessian_dir,
             down_hessian_text_file=args.down_hessian_text_file,
+            down_hessian_layers=args.down_hessian_layers,
             down_hessian_max_tokens=args.down_hessian_max_tokens,
         )
     payload = calibrate_glm5(
