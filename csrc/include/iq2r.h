@@ -27,6 +27,8 @@ enum Glm53DownKernel : int64_t
     kGlm53DownSingle  = 2,
     // TP4 single built for two workgroups per CU (more VGPRs per wave)
     kGlm53DownSingle2 = 3,
+    // TP4 signed decode using the gate's M16 tasks and one block per output tile.
+    kGlm53DownGateTasks = 4,
 };
 
 void iq2r_glm53_m1_route_quant_out(const aiter_tensor_t& input,
@@ -76,7 +78,8 @@ void iq2r_glm53_prefill_sort_quant_out(const aiter_tensor_t& input,
                                        aiter_tensor_t& task_count,
                                        aiter_tensor_t& output,
                                        aiter_tensor_t& scales,
-                                       aiter_tensor_t& scratch);
+                                       aiter_tensor_t& scratch,
+                                       bool compact = false);
 
 void iq2r_glm53_route_reduce_out(const aiter_tensor_t& route_output,
                                  const aiter_tensor_t& route_weights,
@@ -174,5 +177,28 @@ void iq2r_glm53_down_reduce_add_ordered_out(const aiter_tensor_t& activations,
                                 int64_t chunks,
                                 const aiter_tensor_t& shared_add,
                                 const aiter_tensor_t& output_order);
+
+void iq2r_glm53_down_reduce_columns_out(const aiter_tensor_t& activations,
+                                const aiter_tensor_t& scales,
+                                const aiter_tensor_t& data,
+                                const aiter_tensor_t& auxiliary,
+                                const aiter_tensor_t& tasks,
+                                const aiter_tensor_t& task_count,
+                                aiter_tensor_t& route_output,
+                                const aiter_tensor_t& scatter,
+                                const aiter_tensor_t& route_weights,
+                                aiter_tensor_t& output,
+                                int64_t chunks,
+                                const aiter_tensor_t& shared_add,
+                                const aiter_tensor_t& output_order,
+                                int64_t first_chunk,
+                                int64_t end_chunk);
+
+void iq2r_glm53_norm_halves_out(aiter_tensor_t& output,
+                                 aiter_tensor_t& residual_out,
+                                 const aiter_tensor_t& input,
+                                 const aiter_tensor_t& residual,
+                                 const aiter_tensor_t& weight,
+                                 double epsilon);
 
 } // namespace aiter

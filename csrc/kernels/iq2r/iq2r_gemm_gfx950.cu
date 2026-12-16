@@ -512,7 +512,7 @@ __device__ __forceinline__ uint32_t iq2r_v5_paired_quad_meta(const IQ2RCompresse
 
 // Build a signed lookup for the four original FP8 copies. Each thread
 // expands one 4-byte word into eight pairs, one per sign prefix.
-template<int Threads>
+template<int Threads,bool Gate=false>
 __device__ __forceinline__ void iq2r_v5_signed_book(uint64_t* lds,const uint8_t* aux,int thread)
 {
     // Keep the small table builder from hoisting a live mask per sign
@@ -530,8 +530,11 @@ __device__ __forceinline__ void iq2r_v5_signed_book(uint64_t* lds,const uint8_t*
         if constexpr(Threads==256) { bits=mask; asm volatile("" : "+v"(bits)); }
         else bits=mask;
         const uint32_t a=word|bits;
-        reinterpret_cast<uint32_t*>(lds)[row+s*64]=a;
-        reinterpret_cast<uint32_t*>(lds)[row+s*64+512]=a^0x80000000u;
+        // The gate lookup permutes each 64-word row by its sign prefix.
+        // Match the load-time layout while forming the table in LDS.
+        const int slot=(Gate ? row^(s*8) : row)+s*64;
+        reinterpret_cast<uint32_t*>(lds)[slot]=a;
+        reinterpret_cast<uint32_t*>(lds)[slot+512]=a^0x80000000u;
     }
 }
 
@@ -851,21 +854,23 @@ struct Glm53SharedArgs
     const int32_t* scatter;      // route slot -> sorted route row
     __hip_bfloat16* act;         // [tokens][I]
     int tokens;
-    int routed_blocks;
+    // A full grid puts the shared blocks first and stores their count.
+    // Persistent grids retain the routed count, or zero for a mixed grid.
+    int grid_split;
 };
 
-// Routed workgroups of a launch (see Glm53SharedArgs::routed_blocks).
+// Routed workgroups of a launch (see Glm53SharedArgs::grid_split).
 __device__ __forceinline__ int glm53_routed_grid(const Glm53SharedArgs& sh)
 {
-    return sh.routed_blocks>0 ? sh.routed_blocks : static_cast<int>(gridDim.x);
+    return sh.grid_split>0 ? sh.grid_split : static_cast<int>(gridDim.x);
 }
 
 // First shared item of this workgroup and the stride between its items.
 __device__ __forceinline__ int2 glm53_shared_span(const Glm53SharedArgs& sh)
 {
-    if(sh.routed_blocks>0)
-        return make_int2(static_cast<int>(blockIdx.x)-sh.routed_blocks,
-                         static_cast<int>(gridDim.x)-sh.routed_blocks);
+    if(sh.grid_split>0)
+        return make_int2(static_cast<int>(blockIdx.x)-sh.grid_split,
+                         static_cast<int>(gridDim.x)-sh.grid_split);
     return make_int2(static_cast<int>(blockIdx.x),static_cast<int>(gridDim.x));
 }
 
@@ -1121,7 +1126,7 @@ __global__ __launch_bounds__(512,1) void glm53_gate_m1_kernel(
                 // The MFMA reads byte 0 of the scale.
                 sa[it]=scales[static_cast<int64_t>(rows[0])*192+(wave*6+it)*4+lane_group];
             }
-            if constexpr(Signed) iq2r_v5_signed_book<512>(shared.codebook,aux,wave*64+lane);
+            if constexpr(Signed) iq2r_v5_signed_book<512,true>(shared.codebook,aux,wave*64+lane);
             else iq2r_v2_book_form<512,Entries>(shared.codebook,gate_base,wave*64+lane);
             __syncthreads();
 #pragma unroll
@@ -1136,7 +1141,7 @@ __global__ __launch_bounds__(512,1) void glm53_gate_m1_kernel(
         else
         {
         IQ2RCompressedQuad pending=iq2r_scheduled_load_quad<Policy,Entries>(data,data_bytes,base,lane);
-        if constexpr(Signed) iq2r_v5_signed_book<512>(shared.codebook,aux,wave*64+lane);
+        if constexpr(Signed) iq2r_v5_signed_book<512,true>(shared.codebook,aux,wave*64+lane);
         else iq2r_v2_book_form<512,Entries>(shared.codebook,gate_base,wave*64+lane);
         asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
         __syncthreads();
@@ -1233,14 +1238,19 @@ __global__ __launch_bounds__(64*Waves,2) void glm53_gate_prefill_kernel(
 {
 #if defined(__gfx950__)
     constexpr int Rows=64,MAtoms=4,Threads=Waves*64;
+    // Prefetch three K tiles per buffer on the signed path. Each K768 partial
+    // still consumes its six K128 tiles in order, with two buffer swaps.
+    constexpr int Step=Signed ? 3 : 1;
+    static_assert(6%Step==0);
     constexpr int BookWords=iq2r_codebook_words<Classes,Entries>();
     struct Storage {
         alignas(16) uint64_t codebook[Signed ? 2048 : BookWords];
         int row_ids[Rows];
-        uint8_t scales[2*Rows*4];
+        alignas(16) uint8_t scales[Signed ? Rows*192 : 2*Step*Rows*4];
         union {
-            alignas(16) uint8_t input[2*Rows*128];
+            alignas(16) uint8_t input[2*Step*Rows*128];
             alignas(16) __hip_bfloat16 gate[16][Waves*64];
+            alignas(16) __hip_bfloat16 fragment[Waves][1024];
         } reuse;
     };
     __shared__ Storage shared;
@@ -1248,9 +1258,9 @@ __global__ __launch_bounds__(64*Waves,2) void glm53_gate_prefill_kernel(
     const int lane_row=lane%16,lane_group=lane/16;
     const int nt=task_count[0];
     int previous_expert=-1;
-    // The signed TP4 grid covers the entire task bound. Other layouts
+    // The signed grid covers the entire task bound. Other layouts
     // run the persistent loop with their configured number of blocks.
-    const int stride=Signed && NT==16 ? nt*(NT/Waves) : static_cast<int>(gridDim.x);
+    const int stride=Signed ? nt*(NT/Waves) : static_cast<int>(gridDim.x);
     for(int work=blockIdx.x;work<nt*(NT/Waves);work+=stride)
     {
         int index=work;
@@ -1282,7 +1292,7 @@ __global__ __launch_bounds__(64*Waves,2) void glm53_gate_prefill_kernel(
         if(expert!=previous_expert)
         {
             // The copies are formed from copy 0; the barrier below publishes them.
-            if constexpr(Signed) iq2r_v5_signed_book<Threads>(shared.codebook,aux,linear);
+            if constexpr(Signed) iq2r_v5_signed_book<Threads,true>(shared.codebook,aux,linear);
             else iq2r_v2_book_form<Threads,Entries>(shared.codebook,iq2r_v2_book_base_load<Threads,Entries>(aux,linear),linear);
             previous_expert=expert;
         }
@@ -1302,6 +1312,26 @@ __global__ __launch_bounds__(64*Waves,2) void glm53_gate_prefill_kernel(
             source_a[copy]=shared.row_ids[r]*6144+col;
         }
         const int source_s=shared.row_ids[lane]*192;
+        // All four waves cooperate on the scale loads. TP8 groups four
+        // neighboring K tiles into one 16-byte transfer per lane.
+        if constexpr(Signed && NT==8)
+        {
+#pragma unroll
+            for(int i=0;i<12/Waves;++i)
+            {
+                const int k4=i*Waves+wave;
+                s_buffer.template async_load<16>(shared.scales+k4*Rows*16,source_s+16*k4);
+            }
+        }
+        else if constexpr(Signed)
+        {
+#pragma unroll
+            for(int i=0;i<48/Waves;++i)
+            {
+                const int k=i+wave*(48/Waves);
+                s_buffer.template async_load<4>(shared.scales+k*Rows*4,source_s+4*k);
+            }
+        }
         auto issue_a=[&](int kt,int slot)
         {
 #pragma unroll
@@ -1312,7 +1342,7 @@ __global__ __launch_bounds__(64*Waves,2) void glm53_gate_prefill_kernel(
                 const int destination=slot*Rows*128+(wave*64+copy*Threads)*16;
                 a_buffer.template async_load<16>(shared.reuse.input+destination,source_a[copy]+kt*128);
             }
-            if(wave==0)
+            if(!Signed && wave==0)
                 s_buffer.template async_load<4>(shared.scales+slot*Rows*4,source_s+kt*4);
             asm volatile("" ::: "memory");
         };
@@ -1327,7 +1357,8 @@ __global__ __launch_bounds__(64*Waves,2) void glm53_gate_prefill_kernel(
         }
         // d words load one K256 ahead, with the records.
         uint32_t pending_d=iq2r_v2_bases<Classes,Entries>(aux,n_tile,24,0,lane_row);
-        issue_a(0,0);
+#pragma unroll
+        for(int i=0;i<Step;++i)issue_a(i,i);
         opus::vector_t<float,4> total[MAtoms][4]={};
 #pragma unroll 1
         for(int partition=0;partition<8;++partition)
@@ -1337,12 +1368,15 @@ __global__ __launch_bounds__(64*Waves,2) void glm53_gate_prefill_kernel(
             for(int iter=0;iter<6;++iter)
             {
                 const int kt=partition*6+iter;
-                const int slot=kt&1;
+                const int slot=kt%(Step*2);
                 const IQ2RCompressedQuad compressed=pending;
-                // The previous iteration issued the current A/scales. All
-                // waves must finish consuming the older slot before reuse.
-                asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-                __syncthreads();
+                // All waves must finish reading the previous buffer
+                // before it becomes the next group's DMA target.
+                if(iter%Step==0)
+                {
+                    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+                    __syncthreads();
+                }
                 IQ2RActivationFragment a[MAtoms];uint32_t sa[MAtoms];
 #pragma unroll
                 for(int m=0;m<MAtoms;++m)
@@ -1350,12 +1384,20 @@ __global__ __launch_bounds__(64*Waves,2) void glm53_gate_prefill_kernel(
                     const int r=m*16+lane_row,col=lane_group*16;
                     *reinterpret_cast<uint4*>(a[m].bytes)=*reinterpret_cast<const uint4*>(shared.reuse.input+slot*Rows*128+((r*128+col)^(((r>>1)&7)<<4)));
                     *reinterpret_cast<uint4*>(a[m].bytes+16)=*reinterpret_cast<const uint4*>(shared.reuse.input+slot*Rows*128+((r*128+col+64)^(((r>>1)&7)<<4)));
-                    sa[m]=shared.scales[slot*Rows*4+r*4+lane_group];
+                    if constexpr(Signed && NT==8)
+                        sa[m]=shared.scales[(kt/4)*Rows*16+r*16+(kt%4)*4+lane_group];
+                    else
+                        sa[m]=shared.scales[(Signed ? kt : slot)*Rows*4+r*4+lane_group];
+                }
+                if(iter%Step==0 && kt+Step<48)
+                {
+#pragma unroll
+                    for(int off=0;off<Step;++off)
+                        issue_a(kt+Step+off,(kt+Step+off)%(Step*2));
                 }
                 bases=pending_d;
                 if(kt<47)
                 {
-                    issue_a(kt+1,1-slot);
                     pending=iq2r_scheduled_load_quad<0,Entries>(data,data_bytes,iq2r_quad_offset<Entries>(n_tile,kt+1),lane);
                     if constexpr(Entries==1024)
                     {
@@ -1381,17 +1423,34 @@ __global__ __launch_bounds__(64*Waves,2) void glm53_gate_prefill_kernel(
             for(int atom=0;atom<4;++atom)
 #pragma unroll
                 for(int component=0;component<4;++component)
-                    shared.reuse.gate[lane_group*4+component][wave*64+atom*16+lane_row]=__float2bfloat16(total[m][atom][component]*iq2r_gain<Classes>(aux,auxiliary_bytes,lane_row));
-            __syncthreads();
-            const int local_row=linear/(Waves*4),quad=(linear/4)%Waves,qlane=linear%4;
+                {
+                    const auto v=__float2bfloat16(total[m][atom][component]*iq2r_gain<Classes>(aux,auxiliary_bytes,lane_row));
+                    if constexpr(Signed)
+                    {
+                        const int group=NT==16 ? atom*4+component : component*4+atom;
+                        shared.reuse.fragment[wave][group*64+lane]=v;
+                    }
+                    else
+                        shared.reuse.gate[lane_group*4+component][wave*64+atom*16+lane_row]=v;
+                }
+            // Each signed wave owns a complete 32-value quantization group.
+            // Transpose its pairs in private LDS without a cross-wave barrier.
+            if constexpr(Signed)__builtin_amdgcn_wave_barrier();
+            else __syncthreads();
+            const int local_row=Signed ? lane/4 : linear/(Waves*4);
+            const int quad=Signed ? wave : (linear/4)%Waves,qlane=lane%4;
             const int row=begin+m*16+local_row;
+            const int group=NT==16 ? qlane*4+local_row%4 : (local_row%4)*4+qlane;
+            const auto* src=Signed ? shared.reuse.fragment[wave]+group*64+(local_row/4)*16
+                                   : shared.reuse.gate[local_row]+quad*64+qlane*16;
+            alignas(16) __hip_bfloat16 pairs[16];
+            __builtin_memcpy(pairs,src,32);
             float values[8];float abs_max=aiter::kAmaxFloor;
 #pragma unroll
             for(int element=0;element<8;++element)
             {
-                const int col=quad*64+(qlane*8+element)*2;
-                const float gate=__bfloat162float(shared.reuse.gate[local_row][col]);
-                const float up=__bfloat162float(shared.reuse.gate[local_row][col+1]);
+                const float gate=__bfloat162float(pairs[element*2]);
+                const float up=__bfloat162float(pairs[element*2+1]);
                 values[element]=__bfloat162float(__float2bfloat16((gate/(1.0f+__expf(-gate)))*(up+0.0f)));
                 abs_max=fmaxf(abs_max,fabsf(values[element]));
             }
@@ -1408,7 +1467,8 @@ __global__ __launch_bounds__(64*Waves,2) void glm53_gate_prefill_kernel(
                 *reinterpret_cast<opus::vector_t<opus::fp8_t,8>*>(output+static_cast<int64_t>(row)*(NT*32)+out_quad*32+qlane*8)=q;
                 if(qlane==0)output_scales[static_cast<int64_t>(row)*NT+out_quad]=bs.byte;
             }
-            __syncthreads();
+            if constexpr(Signed)__builtin_amdgcn_wave_barrier();
+            else __syncthreads();
         }
     }
 #endif
@@ -1553,11 +1613,12 @@ __device__ __forceinline__ void glm53_decode_packed_atom(
 // TP4 down, K tiles outermost: the three atoms of a triplet share
 // each K tile's activation fragment, metadata swap and scale bytes. Each
 // atom's sum still accumulates ((k0+k1)+k2)+k3 from zero-initialized MFMAs.
-template<int KT,int MAtoms,int Classes,int Entries,bool Signed>
+template<int KT,int MAtoms,int Classes,int Entries,bool Signed,bool Direct>
 __device__ __forceinline__ void glm53_down_tp4_triplet(
     const IQ2RCompressedTriplet (&compressed)[KT],const uint64_t* codebook,uint64_t bases,
     const uint8_t* input,const uint8_t* scales,int active_m,int lane_row,int lane_group,
-    opus::vector_t<float,4> (&sum)[3][MAtoms])
+    opus::vector_t<float,4> (&sum)[3][MAtoms],
+    const IQ2RActivationFragment (&fragments)[KT],const uint32_t (&scale_bytes)[KT])
 {
     constexpr int K=KT*128;
 #pragma unroll
@@ -1567,11 +1628,20 @@ __device__ __forceinline__ void glm53_down_tp4_triplet(
         for(int m=0;m<MAtoms;++m)
         {
             if(m>=active_m)continue;
-            const int r=m*16+lane_row,col=kt*128+lane_group*16;
             IQ2RActivationFragment a;
-            *reinterpret_cast<uint4*>(a.bytes)=*reinterpret_cast<const uint4*>(input+((r*K+col)^((r&15)<<4)));
-            *reinterpret_cast<uint4*>(a.bytes+16)=*reinterpret_cast<const uint4*>(input+((r*K+col+64)^((r&15)<<4)));
-            const uint32_t sa=scales[r*(K/32)+kt*4+lane_group];
+            uint32_t sa;
+            if constexpr(Direct)
+            {
+                a=fragments[kt];
+                sa=scale_bytes[kt];
+            }
+            else
+            {
+                const int r=m*16+lane_row,col=kt*128+lane_group*16;
+                *reinterpret_cast<uint4*>(a.bytes)=*reinterpret_cast<const uint4*>(input+((r*K+col)^((r&15)<<4)));
+                *reinterpret_cast<uint4*>(a.bytes+16)=*reinterpret_cast<const uint4*>(input+((r*K+col+64)^((r&15)<<4)));
+                sa=scales[r*(K/32)+kt*4+lane_group];
+            }
             IQ2RLevels lv{};
             uint32_t sc=0;
             if constexpr(Signed)
@@ -1684,7 +1754,7 @@ __device__ __forceinline__ void glm53_shared_down_item(const Glm53SharedArgs& sh
     else glm53_shared_down_item_ma<KT,4>(sh,output,rows,item);
 }
 
-template<int Waves,int MAtoms,int Groups,int XCD,int TaskGroup,int KT,int Occupancy,int Classes,int Entries,bool Signed=false>
+template<int Waves,int MAtoms,int Groups,int XCD,int TaskGroup,int KT,int Occupancy,int Classes,int Entries,bool Signed=false,bool GateTasks=false>
 __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
     const opus::fp8_t* __restrict__ activations,
     const uint8_t* __restrict__ activation_scales,
@@ -1697,24 +1767,39 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
 {
 #if defined(__gfx950__)
     constexpr int K=KT*128,Rows=16*MAtoms,Columns=48*Waves*Groups,Threads=64*Waves;
+    // At M8 each wave reuses the same four fragments for four groups.
+    // Keep the fragments in registers and reserve LDS only for the table.
+    constexpr bool Direct=GateTasks && Groups==4;
     struct Storage {
         alignas(16) uint64_t codebook[Signed ? 2048 : iq2r_codebook_words<Classes,Entries>()];
-        alignas(16) uint8_t input[Rows*K];
-        uint8_t scales[Rows*(K/32)];
+        alignas(16) uint8_t input[Direct ? 1 : Rows*K];
+        uint8_t scales[Direct ? 1 : Rows*(K/32)];
     };
     __shared__ Storage shared;
     // A wave-uniform wave index keeps the single-atom variant within 168 VGPRs
     // (three workgroups per CU) without spilling.
     const int lane=threadIdx.x,wave=__builtin_amdgcn_readfirstlane(threadIdx.y),linear=wave*64+lane;
     const int lane_row=lane%16,lane_group=lane/16;
-    const int nt=task_count[0];
+    int nt=task_count[0];
+    if constexpr(GateTasks)
+        asm volatile("" : "+s"(nt), "+s"(sh.grid_split));
     opus::gmem<uint8_t> a_buffer(activations,static_cast<unsigned int>(M*K));
     opus::gmem<opus::bf16_t> out_buffer(output,static_cast<unsigned int>(M*6144*sizeof(__hip_bfloat16)));
     opus::gmem<uint8_t> scale_buffer(activation_scales,static_cast<unsigned int>(M*(K/32)));
     // The signed TP4 launch assigns dedicated shared blocks first. Avoid
     // serializing shared work with the first tasks in the routed loop.
-    const int leading=Signed && sh.routed_blocks>0 ? static_cast<int>(gridDim.x)-sh.routed_blocks : 0;
+    const int leading=GateTasks ? sh.grid_split : Signed && sh.grid_split>0 ? static_cast<int>(gridDim.x)-sh.grid_split : 0;
     const int routed_id=static_cast<int>(blockIdx.x)-leading;
+    static_assert(!GateTasks || (Signed && Entries==64 && KT==4 && MAtoms==1 && Waves==4 && (Groups==2 || Groups==4)));
+    if constexpr(GateTasks)
+    {
+        if(routed_id<0)
+        {
+            glm53_shared_down_item<KT>(sh,output,M,blockIdx.x);
+            return;
+        }
+    }
+    else
     {
         const int2 span=leading ? make_int2(static_cast<int>(blockIdx.x),static_cast<int>(gridDim.x)) : glm53_shared_span(sh);
         for(int item=span.x;item>=0 && item<glm53_shared_down_items(sh);item+=span.y)
@@ -1722,7 +1807,7 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
         if(routed_id<0 || routed_id>=glm53_routed_grid(sh))return;
     }
     int previous_expert=-1;
-    for(int work=routed_id;work<nt*(6144/Columns);work+=glm53_routed_grid(sh))
+    for(int work=routed_id;work<nt*(6144/Columns);work+=(GateTasks ? nt*(6144/Columns) : glm53_routed_grid(sh)))
     {
         int index=work;
         if constexpr(XCD>0)
@@ -1733,7 +1818,12 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
             index=die<tall?die*per+local:tall*per+(die-tall)*(per-1)+local;
         }
         int task=index%nt,output_tile=index/nt;
-        if constexpr(TaskGroup>0)
+        if constexpr(GateTasks)
+        {
+            task=static_cast<unsigned>(index)/(6144/Columns);
+            output_tile=static_cast<unsigned>(index)%(6144/Columns);
+        }
+        else if constexpr(TaskGroup>0)
         {
             const int first=(index/(TaskGroup*(6144/Columns)))*TaskGroup;
             const int valid=min(TaskGroup,nt-first),local=index%(TaskGroup*(6144/Columns));
@@ -1741,13 +1831,20 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
         }
         const int n_tile=output_tile;
         const int begin=tasks[task*3],count=tasks[task*3+1],expert=tasks[task*3+2];
-        if(begin<0 || count<=0 || begin+count>M || expert<0 || expert>=expert_count)continue;
+        if constexpr(GateTasks)
+        {
+            if((begin<0) | (count<=0) | (begin+count>M) |
+               (static_cast<unsigned>(expert)>=static_cast<unsigned>(expert_count)))continue;
+        }
+        else if(begin<0 || count<=0 || begin+count>M || expert<0 || expert>=expert_count)continue;
+        if constexpr(GateTasks)
+            if(count>Rows)return;
         const uint8_t* data=all_data+static_cast<int64_t>(expert)*data_bytes;
         const uint8_t* aux=all_auxiliary+static_cast<int64_t>(expert)*auxiliary_bytes;
         // 1,024 entries stage only copy 0 (8 KB rather than 32 KB of stored
         // copies) and form copies 1-3 before the barrier.
         bool form_book=false;
-        if(previous_expert!=expert)
+        if(!GateTasks && previous_expert!=expert)
         {
             if constexpr(Entries==1024)
             {
@@ -1760,23 +1857,26 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
                 iq2r_stage_codebook_async<iq2r_codebook_words<Classes,Entries>(),Waves>(shared.codebook,aux,wave,lane);
             previous_expert=expert;
         }
-        for(int row_base=begin;row_base<begin+count;row_base+=Rows)
+        for(int row_base=begin;row_base<begin+count;row_base+=(GateTasks ? count : Rows))
         {
-            const int row_count=min(Rows,begin+count-row_base);
-            const int active_m=(row_count+15)/16;
+            const int row_count=GateTasks ? count : min(Rows,begin+count-row_base);
+            const int active_m=GateTasks ? 1 : (row_count+15)/16;
+            if constexpr(!Direct)
+            {
 #pragma unroll
-            for(int copy=0;copy<(Rows*K+Threads*16-1)/(Threads*16);++copy)
-            {
-                const int offset=(linear+copy*Threads)*16;
-                const int r=offset/K,col=(offset%K)^((r&15)<<4);
-                const int src=(row_base+min(r,row_count-1))*K+col;
-                const int dest=(wave*64+copy*Threads)*16;
-                if(dest<Rows*K)a_buffer.template async_load<16>(shared.input+dest,src);
-            }
-            if(linear<Rows*(K/128))
-            {
-                const int r=linear/(K/128),col=(linear%(K/128))*4;
-                scale_buffer.template async_load<4>(shared.scales+wave*64*4,(row_base+min(r,row_count-1))*(K/32)+col);
+                for(int copy=0;copy<(Rows*K+Threads*16-1)/(Threads*16);++copy)
+                {
+                    const int offset=(linear+copy*Threads)*16;
+                    const int r=offset/K,col=(offset%K)^((r&15)<<4);
+                    const int src=(row_base+min(r,row_count-1))*K+col;
+                    const int dest=(wave*64+copy*Threads)*16;
+                    if(dest<Rows*K)a_buffer.template async_load<16>(shared.input+dest,src);
+                }
+                if(linear<Rows*(K/128))
+                {
+                    const int r=linear/(K/128),col=(linear%(K/128))*4;
+                    scale_buffer.template async_load<4>(shared.scales+wave*64*4,(row_base+min(r,row_count-1))*(K/32)+col);
+                }
             }
             IQ2RCompressedTriplet pending[KT];
             uint64_t pending_bases=0;
@@ -1790,6 +1890,26 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
                     for(int kt=0;kt<KT;kt+=2)
                         pending[kt].third.w=pending[kt+1].third.w=*(data+glm53_ext_offset<KT>(nb,kt,lane));
             }
+            IQ2RActivationFragment fragments[KT];
+            uint32_t scale_bytes[KT];
+            if constexpr(Direct)
+            {
+                const int pos=row_base+min(lane_row,row_count-1);
+                const uint4 sc=*reinterpret_cast<const uint4*>(activation_scales+pos*(K/32));
+                const uint8_t* ptr=reinterpret_cast<const uint8_t*>(activations)+pos*K;
+#pragma unroll
+                for(int kt=0;kt<KT;++kt)
+                {
+                    const int col=kt*128+lane_group*16;
+                    auto& a=fragments[kt];
+                    *reinterpret_cast<uint4*>(a.bytes)=*reinterpret_cast<const uint4*>(ptr+col);
+                    *reinterpret_cast<uint4*>(a.bytes+16)=*reinterpret_cast<const uint4*>(ptr+col+64);
+                    const uint32_t word=kt==0 ? sc.x : kt==1 ? sc.y : kt==2 ? sc.z : sc.w;
+                    scale_bytes[kt]=(word>>(lane_group*8))&255U;
+                }
+            }
+            // Issue activation and packed weight loads before expanding the signed table.
+            if constexpr(GateTasks)iq2r_v5_signed_book<Threads>(shared.codebook,aux,linear);
             asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
             if constexpr(Entries==1024)
                 if(form_book)
@@ -1823,7 +1943,9 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
 #pragma unroll
                     for(int kt=1;kt<KT;kt+=2)compressed[kt].third.w>>=4;
                 opus::vector_t<float,4> sums[3][MAtoms];
-                glm53_down_tp4_triplet<KT,MAtoms,Classes,Entries,Signed>(compressed,shared.codebook,bases,shared.input,shared.scales,active_m,lane_row,lane_group,sums);
+                glm53_down_tp4_triplet<KT,MAtoms,Classes,Entries,Signed,Direct>(
+                    compressed,shared.codebook,bases,shared.input,shared.scales,
+                    active_m,lane_row,lane_group,sums,fragments,scale_bytes);
 #pragma unroll
                 for(int atom=0;atom<3;++atom)
 #pragma unroll
@@ -1838,7 +1960,7 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_tp4_kernel(
                     out_buffer.template store<4>(packed,glm53_row_offset(out_r<row_count,(row_base+out_r)*6144+out_col));
                 }
             }
-            __syncthreads();
+            if constexpr(!GateTasks)__syncthreads();
         }
     }
 #endif
@@ -2039,7 +2161,7 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_prefill_tp4_ker
 // Chunks splits N across launches; outputs are stored [N/Columns][M][Columns]
 // for glm53_reduce_chunk_kernel.
 template<int Waves,int MAtoms,int Groups,int XCD,int TaskGroup,int Chunks,int Classes,int Entries>
-__global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
+__global__ __launch_bounds__(64*Waves,MAtoms==4 ? 2 : 1) void glm53_down_prefill_tp8_kernel(
     const opus::fp8_t* __restrict__ activations,
     const uint8_t* __restrict__ activation_scales,
     const uint8_t* __restrict__ all_data,
@@ -2054,6 +2176,13 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
     // With a 1,024-entry book, the activation scales stay in registers
     // (glm53_tp8_scales): the copies and the input tile then fill exactly a
     // quarter of the CU's LDS at MAtoms 2, so four workgroups still fit.
+    constexpr bool Wide=MAtoms==4;
+    // The wide four- and eight-chunk launches cover the full task grid.
+    // One block reads its two K128 activation fragments once per row atom,
+    // then reuses them across the four adjacent 48-column groups.
+    constexpr bool SingleTask=Wide && Chunks>=4;
+    static_assert(!Wide || (Entries==64 && Groups==4 && Waves==4 && TaskGroup==1));
+    static_assert(6144%(Columns*Chunks)==0);
     constexpr bool StageScales=Entries!=1024;
     struct StagedStorage {
         alignas(16) uint64_t codebook[iq2r_codebook_words<Classes,Entries>()];
@@ -2066,7 +2195,7 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
     };
     using Storage=std::conditional_t<StageScales,StagedStorage,BareStorage>;
     __shared__ Storage shared;
-    const int lane=threadIdx.x,wave=threadIdx.y,linear=wave*64+lane;
+    const int lane=threadIdx.x,wave=Wide ? __builtin_amdgcn_readfirstlane(threadIdx.y) : threadIdx.y,linear=wave*64+lane;
     const int lane_row=lane%16,lane_group=lane/16;
     const int nt=task_count[0];
     opus::gmem<uint8_t> a_buffer(activations,static_cast<unsigned int>(M*256));
@@ -2074,7 +2203,8 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
     opus::gmem<opus::bf16_t> out_buffer(output,static_cast<unsigned int>(M*6144*sizeof(__hip_bfloat16)));
     opus::gmem<uint8_t> scale_buffer(activation_scales,static_cast<unsigned int>(M*8));
     int previous_expert=-1;
-    for(int work=blockIdx.x;work<nt*(6144/Columns/Chunks);work+=gridDim.x)
+    const int total_work=nt*(6144/Columns/Chunks);
+    for(int work=blockIdx.x;work<total_work;work+=(SingleTask ? total_work : gridDim.x))
     {
         int index=work;
         if constexpr(XCD>0)
@@ -2085,7 +2215,12 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
             index=die<tall?die*per+local:tall*per+(die-tall)*(per-1)+local;
         }
         int task=index%nt,output_tile=index/nt;
-        if constexpr(TaskGroup>0)
+        if constexpr(TaskGroup==1)
+        {
+            task=static_cast<unsigned>(index)/(6144/Columns/Chunks);
+            output_tile=static_cast<unsigned>(index)%(6144/Columns/Chunks);
+        }
+        else if constexpr(TaskGroup>0)
         {
             const int first=(index/(TaskGroup*(6144/Columns/Chunks)))*TaskGroup;
             const int valid=min(TaskGroup,nt-first),local=index%(TaskGroup*(6144/Columns/Chunks));
@@ -2093,7 +2228,12 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
         }
         const int n_tile=output_tile+chunk*(6144/Columns/Chunks);
         const int begin=tasks[task*3],count=tasks[task*3+1],expert=tasks[task*3+2];
-        if(begin<0 || count<=0 || begin+count>M || expert<0 || expert>=expert_count)continue;
+        if constexpr(SingleTask)
+        {
+            if((begin<0) | (count<=0) | (begin+count>M) |
+               (static_cast<unsigned>(expert)>=static_cast<unsigned>(expert_count)))return;
+        }
+        else if(begin<0 || count<=0 || begin+count>M || expert<0 || expert>=expert_count)continue;
         const uint8_t* data=all_data+static_cast<int64_t>(expert)*data_bytes;
         const uint8_t* aux=all_auxiliary+static_cast<int64_t>(expert)*auxiliary_bytes;
         if(previous_expert!=expert)
@@ -2101,7 +2241,7 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
             iq2r_v2_book_form<Threads,Entries>(shared.codebook,iq2r_v2_book_base_load<Threads,Entries>(aux,linear),linear);
             previous_expert=expert;
         }
-        for(int row_base=begin;row_base<begin+count;row_base+=Rows)
+        for(int row_base=begin;row_base<begin+count;row_base+=(Wide ? count : Rows))
         {
             const int row_count=min(Rows,begin+count-row_base);
             const int active_m=(row_count+15)/16;
@@ -2149,7 +2289,29 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
             asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
             __syncthreads();
 
-#pragma unroll 1
+            const auto fragment=[&](int m,int kt)
+            {
+                const int r=m*16+lane_row,col=kt*128+lane_group*16;
+                IQ2RActivationFragment a;
+                *reinterpret_cast<uint4*>(a.bytes)=*reinterpret_cast<const uint4*>(shared.input+((r*256+col)^((r&15)<<4)));
+                *reinterpret_cast<uint4*>(a.bytes+16)=*reinterpret_cast<const uint4*>(shared.input+((r*256+col+64)^((r&15)<<4)));
+                return a;
+            };
+            IQ2RActivationFragment cache[2][MAtoms];
+            uint32_t cached_scale[2][MAtoms];
+            if constexpr(SingleTask)
+            {
+#pragma unroll
+                for(int kt=0;kt<2;++kt)
+#pragma unroll
+                    for(int m=0;m<MAtoms;++m)
+                    {
+                        cache[kt][m]=fragment(m,kt);
+                        cached_scale[kt][m]=scale_a(m,kt);
+                        asm volatile("" : "+v"(cache[kt][m].words), "+v"(cached_scale[kt][m]));
+                    }
+            }
+#pragma unroll (SingleTask ? 2 : 1)
             for(int group=0;group<Groups;++group)
             {
         const int n_block=n_tile*(Columns/16)+wave*3+group*Waves*3;
@@ -2167,6 +2329,14 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
             if constexpr(Entries==1024)pending[0].third.w=pending[1].third.w=*(data+glm53_ext_offset<2>(nb,0,lane));
             asm volatile("" ::: "memory");
         }
+            // The reduction consumes 384-column planes. Each wide tile
+            // writes two such planes. The final row predicate masks padding.
+            const auto out_index=[&](int row,int col)
+            {
+                if constexpr(Wide)
+                    return ((n_tile*2+group/2)*M+row)*384+((group&1)*4+wave)*48+col%48;
+                return (n_tile*M+row)*Columns+col%Columns;
+            };
             // The atoms share each K tile's levels and scale bytes.
             IQ2RLevels lv[2];uint32_t sc[2];
 #pragma unroll
@@ -2186,12 +2356,9 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
 #pragma unroll
                 for(int m=0;m<MAtoms;++m)
                 {
-                    if(m>=active_m)continue;
-                    const int r=m*16+lane_row,col=lane_group*16;
-                    IQ2RActivationFragment a;
-                    *reinterpret_cast<uint4*>(a.bytes)=*reinterpret_cast<const uint4*>(shared.input+((r*256+col)^((r&15)<<4)));
-                    *reinterpret_cast<uint4*>(a.bytes+16)=*reinterpret_cast<const uint4*>(shared.input+((r*256+col+64)^((r&15)<<4)));
-                    const uint32_t sa=scale_a(m,0);
+                    if(!Wide && m>=active_m)continue;
+                    const auto a=SingleTask ? cache[0][m] : fragment(m,0);
+                    const uint32_t sa=SingleTask ? cached_scale[0][m] : scale_a(m,0);
                     auto mma=opus::mfma<opus::fp8_t,opus::fp8_t,opus::fp32_t,16,16,128>{};
                     first[m]=mma(w0,a.words,first[m],sb0,sa);
                 }
@@ -2200,12 +2367,9 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
 #pragma unroll
                 for(int m=0;m<MAtoms;++m)
                 {
-                    if(m>=active_m)continue;
-                    const int r=m*16+lane_row,col=128+lane_group*16;
-                    IQ2RActivationFragment a;
-                    *reinterpret_cast<uint4*>(a.bytes)=*reinterpret_cast<const uint4*>(shared.input+((r*256+col)^((r&15)<<4)));
-                    *reinterpret_cast<uint4*>(a.bytes+16)=*reinterpret_cast<const uint4*>(shared.input+((r*256+col+64)^((r&15)<<4)));
-                    const uint32_t sa=scale_a(m,1);
+                    if(!Wide && m>=active_m)continue;
+                    const auto a=SingleTask ? cache[1][m] : fragment(m,1);
+                    const uint32_t sa=SingleTask ? cached_scale[1][m] : scale_a(m,1);
                     opus::vector_t<float,4> second={};
                     auto mma=opus::mfma<opus::fp8_t,opus::fp8_t,opus::fp32_t,16,16,128>{};
                     second=mma(w1,a.words,second,sb1,sa);
@@ -2217,7 +2381,7 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
                     {
                         packed[c]=__builtin_bit_cast(opus::bf16_t,__float2bfloat16((first[m][c]+second[c])*iq2r_gain<Classes>(aux,auxiliary_bytes,0)));
                     }
-                    out_buffer.template store<4>(packed,glm53_row_offset(out_r<row_count,((n_tile*M+row_base+out_r)*Columns+out_col%Columns)));
+                    out_buffer.template store<4>(packed,glm53_row_offset(out_r<row_count,out_index(row_base+out_r,out_col)));
                 }
             }
             {
@@ -2227,12 +2391,9 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
 #pragma unroll
                 for(int m=0;m<MAtoms;++m)
                 {
-                    if(m>=active_m)continue;
-                    const int r=m*16+lane_row,col=lane_group*16;
-                    IQ2RActivationFragment a;
-                    *reinterpret_cast<uint4*>(a.bytes)=*reinterpret_cast<const uint4*>(shared.input+((r*256+col)^((r&15)<<4)));
-                    *reinterpret_cast<uint4*>(a.bytes+16)=*reinterpret_cast<const uint4*>(shared.input+((r*256+col+64)^((r&15)<<4)));
-                    const uint32_t sa=scale_a(m,0);
+                    if(!Wide && m>=active_m)continue;
+                    const auto a=SingleTask ? cache[0][m] : fragment(m,0);
+                    const uint32_t sa=SingleTask ? cached_scale[0][m] : scale_a(m,0);
                     auto mma=opus::mfma<opus::fp8_t,opus::fp8_t,opus::fp32_t,16,16,128>{};
                     first[m]=mma(w0,a.words,first[m],sb0,sa);
                 }
@@ -2241,12 +2402,9 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
 #pragma unroll
                 for(int m=0;m<MAtoms;++m)
                 {
-                    if(m>=active_m)continue;
-                    const int r=m*16+lane_row,col=128+lane_group*16;
-                    IQ2RActivationFragment a;
-                    *reinterpret_cast<uint4*>(a.bytes)=*reinterpret_cast<const uint4*>(shared.input+((r*256+col)^((r&15)<<4)));
-                    *reinterpret_cast<uint4*>(a.bytes+16)=*reinterpret_cast<const uint4*>(shared.input+((r*256+col+64)^((r&15)<<4)));
-                    const uint32_t sa=scale_a(m,1);
+                    if(!Wide && m>=active_m)continue;
+                    const auto a=SingleTask ? cache[1][m] : fragment(m,1);
+                    const uint32_t sa=SingleTask ? cached_scale[1][m] : scale_a(m,1);
                     opus::vector_t<float,4> second={};
                     auto mma=opus::mfma<opus::fp8_t,opus::fp8_t,opus::fp32_t,16,16,128>{};
                     second=mma(w1,a.words,second,sb1,sa);
@@ -2258,7 +2416,7 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
                     {
                         packed[c]=__builtin_bit_cast(opus::bf16_t,__float2bfloat16((first[m][c]+second[c])*iq2r_gain<Classes>(aux,auxiliary_bytes,0)));
                     }
-                    out_buffer.template store<4>(packed,glm53_row_offset(out_r<row_count,((n_tile*M+row_base+out_r)*Columns+out_col%Columns)));
+                    out_buffer.template store<4>(packed,glm53_row_offset(out_r<row_count,out_index(row_base+out_r,out_col)));
                 }
             }
             {
@@ -2268,12 +2426,9 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
 #pragma unroll
                 for(int m=0;m<MAtoms;++m)
                 {
-                    if(m>=active_m)continue;
-                    const int r=m*16+lane_row,col=lane_group*16;
-                    IQ2RActivationFragment a;
-                    *reinterpret_cast<uint4*>(a.bytes)=*reinterpret_cast<const uint4*>(shared.input+((r*256+col)^((r&15)<<4)));
-                    *reinterpret_cast<uint4*>(a.bytes+16)=*reinterpret_cast<const uint4*>(shared.input+((r*256+col+64)^((r&15)<<4)));
-                    const uint32_t sa=scale_a(m,0);
+                    if(!Wide && m>=active_m)continue;
+                    const auto a=SingleTask ? cache[0][m] : fragment(m,0);
+                    const uint32_t sa=SingleTask ? cached_scale[0][m] : scale_a(m,0);
                     auto mma=opus::mfma<opus::fp8_t,opus::fp8_t,opus::fp32_t,16,16,128>{};
                     first[m]=mma(w0,a.words,first[m],sb0,sa);
                 }
@@ -2282,12 +2437,9 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
 #pragma unroll
                 for(int m=0;m<MAtoms;++m)
                 {
-                    if(m>=active_m)continue;
-                    const int r=m*16+lane_row,col=128+lane_group*16;
-                    IQ2RActivationFragment a;
-                    *reinterpret_cast<uint4*>(a.bytes)=*reinterpret_cast<const uint4*>(shared.input+((r*256+col)^((r&15)<<4)));
-                    *reinterpret_cast<uint4*>(a.bytes+16)=*reinterpret_cast<const uint4*>(shared.input+((r*256+col+64)^((r&15)<<4)));
-                    const uint32_t sa=scale_a(m,1);
+                    if(!Wide && m>=active_m)continue;
+                    const auto a=SingleTask ? cache[1][m] : fragment(m,1);
+                    const uint32_t sa=SingleTask ? cached_scale[1][m] : scale_a(m,1);
                     opus::vector_t<float,4> second={};
                     auto mma=opus::mfma<opus::fp8_t,opus::fp8_t,opus::fp32_t,16,16,128>{};
                     second=mma(w1,a.words,second,sb1,sa);
@@ -2299,11 +2451,11 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
                     {
                         packed[c]=__builtin_bit_cast(opus::bf16_t,__float2bfloat16((first[m][c]+second[c])*iq2r_gain<Classes>(aux,auxiliary_bytes,0)));
                     }
-                    out_buffer.template store<4>(packed,glm53_row_offset(out_r<row_count,((n_tile*M+row_base+out_r)*Columns+out_col%Columns)));
+                    out_buffer.template store<4>(packed,glm53_row_offset(out_r<row_count,out_index(row_base+out_r,out_col)));
                 }
             }
             }
-            __syncthreads();
+            if constexpr(!SingleTask)__syncthreads();
         }
     }
 #endif
@@ -2311,8 +2463,8 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_prefill_tp8_kernel(
 
 // Weighted top-k sum for one N chunk of tiled prefill route outputs: one FP32
 // FMA per route in route order, then one BF16 rounding.
-template<int Chunks,int TopK,bool Add,bool Mapped=false>
-__global__ __launch_bounds__(128) void glm53_reduce_chunk_kernel(
+template<int Chunks,int TopK,bool Add,bool Mapped=false,bool Staged=false,bool Fine=(Chunks>=4)>
+__global__ __launch_bounds__(Staged ? 192 : 128) void glm53_reduce_chunk_kernel(
     const __hip_bfloat16* __restrict__ route_output,
     const float* __restrict__ route_weights,const int32_t* __restrict__ scatter,
     __hip_bfloat16* __restrict__ output,int tokens,int chunk,
@@ -2320,39 +2472,96 @@ __global__ __launch_bounds__(128) void glm53_reduce_chunk_kernel(
     const int32_t* __restrict__ order)
 {
 #if defined(__gfx950__)
-    constexpr int Width=6144/Chunks,Tiles=(Width+1023)/1024;
+    // Three waves cover exactly two 384-column planes when staged.
+    constexpr int Vec=Staged?4:8, Tile=Staged?768:1024;
+    using Pack=std::conditional_t<Staged,opus::i32x2_t,uint4>;
+    constexpr int Width=6144/Chunks,Tiles=(Width+Tile-1)/Tile;
     const int token=blockIdx.x/Tiles,tile=blockIdx.x%Tiles;
-    const int local=tile*1024+threadIdx.x*8;
+    const int local=tile*Tile+threadIdx.x*Vec;
     if(token>=tokens || local>=Width)return;
     const int col=chunk*Width+local;
     const int64_t offset=static_cast<int64_t>(token)*6144+col;
     int dst=static_cast<int>(offset);
     if constexpr(Mapped)
     {
-        // The tile and every vector are wholly contained in one 64 KiB slab.
-        const unsigned int slab=static_cast<unsigned int>(order[__builtin_amdgcn_readfirstlane(dst>>15)]);
-        if(slab>=static_cast<unsigned int>(tokens*6144/32768))return;
-        dst=slab*32768+(dst&32767);
+        // Fine transfers index 512 values at a time. An eight-way
+        // column split may start mid-wave relative to a 512-value boundary.
+        if constexpr(Fine)
+        {
+            const unsigned int slab=static_cast<unsigned int>(order[dst>>9]);
+            if(slab>=static_cast<unsigned int>(tokens*12))return;
+            dst=slab*512+(dst&511);
+        }
+        else
+        {
+            // Each wave and every vector are wholly contained in one 64 KiB slab.
+            const unsigned int slab=static_cast<unsigned int>(order[__builtin_amdgcn_readfirstlane(dst>>15)]);
+            if(slab>=static_cast<unsigned int>(tokens*6144/32768))return;
+            dst=slab*32768+(dst&32767);
+        }
     }
-    opus::vector_t<opus::bf16_t,8> shared_values;
+    opus::vector_t<opus::bf16_t,Vec> shared_values;
     if constexpr(Add)
-        *reinterpret_cast<uint4*>(&shared_values)=*reinterpret_cast<const uint4*>(shared_add+offset);
-    float sums[8]={};
-#pragma unroll
-    for(int route=0;route<TopK;++route)
+        *reinterpret_cast<Pack*>(&shared_values)=*reinterpret_cast<const Pack*>(shared_add+offset);
+    float sums[Vec]={};
+    if constexpr(Staged)
     {
-        const int sorted=__builtin_amdgcn_readfirstlane(scatter[token*9+route]);
-        if(sorted<0)continue;  // invalid expert id: the route contributes nothing
-        const float weight=__builtin_bit_cast(float,__builtin_amdgcn_readfirstlane(__builtin_bit_cast(uint32_t,route_weights[token*TopK+route])));
-        const int64_t address=(static_cast<int64_t>(col/384)*tokens*9+sorted)*384+col%384;
-        opus::vector_t<opus::bf16_t,8> values;
-        *reinterpret_cast<uint4*>(&values)=*reinterpret_cast<const uint4*>(route_output+address);
+        // Group the reads on the common all-valid path and retain the
+        // original route order for the FP32 FMAs. Never read rejected IDs.
+        static_assert(TopK==8);
+        int row[TopK], sign=0;
+        float weight[TopK];
 #pragma unroll
-        for(int i=0;i<8;++i)sums[i]=fmaf(static_cast<float>(values[i]),weight,sums[i]);
+        for(int t=0;t<TopK;++t)
+        {
+            row[t]=scatter[token*9+t];
+            sign|=row[t];
+            weight[t]=route_weights[token*TopK+t];
+        }
+        const int64_t plane=static_cast<int64_t>(col/384)*tokens*9*384+col%384;
+        auto read=[&](int r) {
+            return *reinterpret_cast<const Pack*>(route_output+plane+r*384);
+        };
+        auto update=[&](Pack data,float w) {
+            const auto values=__builtin_bit_cast(opus::vector_t<opus::bf16_t,Vec>,data);
+#pragma unroll
+            for(int i=0;i<Vec;++i)sums[i]=fmaf(static_cast<float>(values[i]),w,sums[i]);
+        };
+        if(sign<0)
+        {
+#pragma unroll
+            for(int t=0;t<TopK;++t)
+                if(row[t]>=0)update(read(row[t]),weight[t]);
+        }
+        else
+        {
+            Pack data[TopK];
+#pragma unroll
+            for(int t=0;t<TopK;++t)data[t]=read(row[t]);
+            asm volatile("" : "+v"(data[0]),"+v"(data[1]),"+v"(data[2]),"+v"(data[3]),
+                              "+v"(data[4]),"+v"(data[5]),"+v"(data[6]),"+v"(data[7]));
+#pragma unroll
+            for(int t=0;t<TopK;++t)update(data[t],weight[t]);
+        }
     }
-    opus::vector_t<opus::bf16_t,8> packed;
+    else
+    {
 #pragma unroll
-    for(int i=0;i<8;++i)
+        for(int route=0;route<TopK;++route)
+        {
+            const int sorted=__builtin_amdgcn_readfirstlane(scatter[token*9+route]);
+            if(sorted<0)continue;  // invalid expert id: the route contributes nothing
+            const float weight=__builtin_bit_cast(float,__builtin_amdgcn_readfirstlane(__builtin_bit_cast(uint32_t,route_weights[token*TopK+route])));
+            const int64_t address=(static_cast<int64_t>(col/384)*tokens*9+sorted)*384+col%384;
+            opus::vector_t<opus::bf16_t,Vec> values;
+            *reinterpret_cast<Pack*>(&values)=*reinterpret_cast<const Pack*>(route_output+address);
+#pragma unroll
+            for(int i=0;i<Vec;++i)sums[i]=fmaf(static_cast<float>(values[i]),weight,sums[i]);
+        }
+    }
+    opus::vector_t<opus::bf16_t,Vec> packed;
+#pragma unroll
+    for(int i=0;i<Vec;++i)
     {
         // Match the two BF16 roundings of torch.add(routed, shared).
         __hip_bfloat16 v=__float2bfloat16(sums[i]);
@@ -2360,7 +2569,7 @@ __global__ __launch_bounds__(128) void glm53_reduce_chunk_kernel(
             v=__float2bfloat16(__bfloat162float(v)+static_cast<float>(shared_values[i]));
         packed[i]=__builtin_bit_cast(opus::bf16_t,v);
     }
-    *reinterpret_cast<uint4*>(output+dst)=*reinterpret_cast<const uint4*>(&packed);
+    *reinterpret_cast<Pack*>(output+dst)=*reinterpret_cast<const Pack*>(&packed);
 #endif
 }
 
@@ -2991,6 +3200,54 @@ __device__ __forceinline__ void glm53_quad_decode_mfma(
     opus::vector_t<float,4> (&accumulators)[MAtoms][4],int active_m,
     const uint64_t* v5_sign_lut)
 {
+    if constexpr(Entries == 64 && Signed && MAtoms == 4)
+    {
+        // Issue the signed lookup for the next atom before consuming
+        // the current one. Select each scale directly from the packed
+        // word. Matrix products still accumulate in increasing K order.
+        opus::i32x8_t fragment[4];
+        const uint32_t meta = iq2r_v5_paired_quad_meta(compressed);
+        const IQ2RLevels levels = iq2r_levels<Classes, 512>(meta);
+        const uint32_t sb = iq2r_scale_bytes<Classes>(bases, meta);
+#pragma unroll
+        for(int stage = 0; stage < 5; ++stage)
+        {
+            if(stage < 4)
+            {
+                const uint32_t x = stage == 0 ? compressed.first.x : stage == 1 ? compressed.first.z
+                                 : stage == 2 ? compressed.second.x : compressed.second.z;
+                const uint32_t y = stage == 0 ? compressed.first.y : stage == 1 ? compressed.first.w
+                                 : stage == 2 ? compressed.second.y : compressed.second.w;
+                const uint32_t z = (stage < 2 ? compressed.metadata : compressed.ext) >> (16 * (stage & 1));
+                fragment[stage] = iq2r_v5_paired_atom(
+                    x, y, z, codebook, iq2r_copy_offset<Classes>(levels.low, stage),
+                    iq2r_copy_offset<Classes>(levels.high, stage));
+                asm volatile("" ::: "memory");
+            }
+            if(stage > 0)
+            {
+                const int atom = stage - 1;
+                asm volatile("" : "+v"(fragment[atom]));
+                auto mma = opus::mfma<opus::fp8_t, opus::fp8_t, opus::fp32_t, 16, 16, 128>{};
+#pragma unroll
+                for(int m = 0; m < MAtoms; ++m)
+                {
+                    if(m >= active_m)
+                        continue;
+                    auto& acc = accumulators[m][atom];
+                    auto apply = [&](auto selector) {
+                        acc = mma(activation[m].words, fragment[atom], acc, scale_a[m], sb,
+                                  opus::number<0>{}, selector);
+                    };
+                    if(atom == 0) apply(opus::number<0>{});
+                    else if(atom == 1) apply(opus::number<1>{});
+                    else if(atom == 2) apply(opus::number<2>{});
+                    else apply(opus::number<3>{});
+                }
+            }
+        }
+        return;
+    }
     if constexpr(Entries==64)
     {
         const uint32_t metadata=Signed ? iq2r_v5_paired_quad_meta(compressed) : iq2r_v5_quad_metadata(compressed);
@@ -3063,8 +3320,8 @@ __device__ __forceinline__ void glm53_quad_decode_mfma(
 
 // TP8 (K=256) down, ordered variant: same tiling as glm53_down_prefill_tp8_kernel,
 // but the K1 MFMA accumulates onto the K0 result (one FP32 chain per output).
-template<int Waves,int MAtoms,int Groups,int XCD,int TaskGroup,int Classes,int Entries>
-__global__ __launch_bounds__(64*Waves,1) void glm53_down_tp8_ordered_kernel(
+template<int Waves,int MAtoms,int Groups,int XCD,int TaskGroup,int Classes,int Entries,bool GateTasks=false>
+__global__ __launch_bounds__(64*Waves,GateTasks ? 3 : 1) void glm53_down_tp8_ordered_kernel(
     const opus::fp8_t* __restrict__ activations,
     const uint8_t* __restrict__ activation_scales,
     const uint8_t* __restrict__ all_data,
@@ -3098,6 +3355,20 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_tp8_ordered_kernel(
     // Descriptor bounds are bytes; typed offsets below are BF16 elements.
     opus::gmem<opus::bf16_t> out_buffer(output,static_cast<unsigned int>(M*6144*sizeof(__hip_bfloat16)));
     opus::gmem<uint8_t> scale_buffer(activation_scales,static_cast<unsigned int>(M*8));
+    // Gate tasks contain at most 16 rows. Each workgroup computes a
+    // single 192-column tile, with the shared expert in the leading blocks.
+    static_assert(!GateTasks || (Waves==4 && MAtoms==1 && Groups==1 && Entries==64 && XCD==0));
+    int routed_id=blockIdx.x;
+    if constexpr(GateTasks)
+    {
+        routed_id-=sh.grid_split;
+        if(routed_id<0)
+        {
+            glm53_shared_down_item<2>(sh,output,M,blockIdx.x);
+            return;
+        }
+    }
+    else
     {
         const int2 span=glm53_shared_span(sh);
         for(int item=span.x;item>=0 && item<glm53_shared_down_items(sh);item+=span.y)
@@ -3105,7 +3376,7 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_tp8_ordered_kernel(
         if(static_cast<int>(blockIdx.x)>=glm53_routed_grid(sh))return;
     }
     int previous_expert=-1;
-    for(int work=blockIdx.x;work<nt*(6144/Columns);work+=glm53_routed_grid(sh))
+    for(int work=routed_id;work<nt*(6144/Columns);work+=(GateTasks ? nt*(6144/Columns) : glm53_routed_grid(sh)))
     {
         int index=work;
         if constexpr(XCD>0)
@@ -3116,7 +3387,21 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_tp8_ordered_kernel(
             index=die<tall?die*per+local:tall*per+(die-tall)*(per-1)+local;
         }
         int task=index%nt,output_tile=index/nt;
-        if constexpr(TaskGroup>0)
+        if constexpr(GateTasks)
+        {
+            // Interleave eight complete tasks. Visit the tail in order
+            // to avoid dividing by a variable group size.
+            constexpr unsigned Tiles=6144/Columns, Group=8;
+            const unsigned tile=index,first=(tile/(Group*Tiles))*Group;
+            task=tile/Tiles;
+            output_tile=tile%Tiles;
+            if(first+Group<=static_cast<unsigned>(nt))
+            {
+                task=first+tile%Group;
+                output_tile=(tile/Group)%Tiles;
+            }
+        }
+        else if constexpr(TaskGroup>0)
         {
             const int first=(index/(TaskGroup*(6144/Columns)))*TaskGroup;
             const int valid=min(TaskGroup,nt-first),local=index%(TaskGroup*(6144/Columns));
@@ -3124,13 +3409,20 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_tp8_ordered_kernel(
         }
         const int n_tile=output_tile;
         const int begin=tasks[task*3],count=tasks[task*3+1],expert=tasks[task*3+2];
-        if(begin<0 || count<=0 || begin+count>M || expert<0 || expert>=expert_count)continue;
+        if constexpr(GateTasks)
+        {
+            if((begin<0) | (count<=0) | (begin+count>M) |
+               (static_cast<unsigned>(expert)>=static_cast<unsigned>(expert_count)))continue;
+        }
+        else if(begin<0 || count<=0 || begin+count>M || expert<0 || expert>=expert_count)continue;
+        if constexpr(GateTasks)
+            if(count>Rows)return;
         const uint8_t* data=all_data+static_cast<int64_t>(expert)*data_bytes;
         const uint8_t* aux=all_auxiliary+static_cast<int64_t>(expert)*auxiliary_bytes;
         // 1,024 entries stage only copy 0 (8 KB rather than 32 KB of stored
         // copies) and form copies 1-3 before the barrier.
         bool form_book=false;
-        if(previous_expert!=expert)
+        if(GateTasks || previous_expert!=expert)
         {
             if constexpr(Entries==1024)
             {
@@ -3141,9 +3433,9 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_tp8_ordered_kernel(
                 iq2r_stage_codebook_async<iq2r_codebook_words<Classes,Entries>(),Waves>(shared.codebook,aux,wave,lane);
             previous_expert=expert;
         }
-        for(int row_base=begin;row_base<begin+count;row_base+=Rows)
+        for(int row_base=begin;row_base<begin+count;row_base+=(GateTasks ? count : Rows))
         {
-            const int row_count=min(Rows,begin+count-row_base);
+            const int row_count=GateTasks ? count : min(Rows,begin+count-row_base);
             const int active_m=(row_count+15)/16;
 #pragma unroll
             for(int copy=0;copy<(Rows*256+Threads*16-1)/(Threads*16);++copy)
@@ -3404,7 +3696,7 @@ __global__ __launch_bounds__(64*Waves,1) void glm53_down_tp8_ordered_kernel(
             }
             }
             }
-            __syncthreads();
+            if constexpr(!GateTasks)__syncthreads();
         }
     }
 #endif
@@ -3556,11 +3848,11 @@ __global__ __launch_bounds__(512,4) void glm53_gate_decode_nobarrier_v2_kernel(
     __shared__ Storage shared;
     const int lane=threadIdx.x,wave=threadIdx.y;
     const int lane_row=lane%16,lane_group=lane/16;
-    // The full TP4 grid reserves one block per shared item before
+    // The full signed grid reserves one block per shared item before
     // the routed blocks. No block needs to visit a second expert.
-    static_assert(!Full || (Signed && NT==16 && Entries==64));
-    const int leading=(Full || (Signed && sh.tokens>=4)) && sh.routed_blocks>0
-        ? static_cast<int>(gridDim.x)-sh.routed_blocks : 0;
+    static_assert(!Full || (Signed && (NT==16 || NT==8) && Entries==64));
+    const int leading=Full ? sh.grid_split : Signed && sh.tokens>=4 && sh.grid_split>0
+        ? static_cast<int>(gridDim.x)-sh.grid_split : 0;
     const int routed_id=static_cast<int>(blockIdx.x)-leading;
     if constexpr(Full)
     {
@@ -3585,15 +3877,23 @@ __global__ __launch_bounds__(512,4) void glm53_gate_decode_nobarrier_v2_kernel(
     const int per=(total+7)/8,tall=total%8==0?8:total%8;
     const int first=xcd<tall?xcd*per:tall*per+(xcd-tall)*(per-1);
     const int length=xcd<tall?per:per-1;
-    for(int local=rank;local<length;local+=(Full?length:ranks))
+    // In the full grid adjacent blocks can share a token list and
+    // fetch contiguous output tiles. Persistent grids retain XCD striping.
+    const int limit=Full ? total : length;
+    for(int local=Full ? routed_id : rank;local<limit;local+=(Full?limit:ranks))
     {
-        const int index=first+local;
+        const int index=Full ? local : first+local;
         const int task=index/NT,n_tile=index%NT;
         const int row_begin=tasks[task*3];
         const int row_end=min(row_begin+16,row_begin+tasks[task*3+1]);
         const int expert=tasks[task*3+2];
         const int active_m=(row_end-row_begin+15)/16;
-        if(row_begin>=row_end || row_begin<0 || row_end>routes || expert<0 || expert>=256) continue;
+        if constexpr(Full)
+        {
+            if((row_begin>=row_end) | (row_begin<0) | (row_end>routes) |
+               (static_cast<unsigned>(expert)>=256))continue;
+        }
+        else if(row_begin>=row_end || row_begin<0 || row_end>routes || expert<0 || expert>=256)continue;
         const uint8_t* data=all_data+static_cast<int64_t>(expert)*data_bytes;
         const uint8_t* aux=all_auxiliary+static_cast<int64_t>(expert)*auxiliary_bytes;
         // The previous item ended in a barrier, so the book may be overwritten.
@@ -3623,55 +3923,95 @@ __global__ __launch_bounds__(512,4) void glm53_gate_decode_nobarrier_v2_kernel(
         // d table: [N tile][24 K256 columns][16 rows] words after the copies.
         const int d_off=BookWords*8+(n_tile*24*16+lane_row)*4;
         uint64_t pending_book[4]={};
-        IQ2RCompressedQuad pending=iq2r_scheduled_load_quad<2,Entries>(data,data_bytes,base,lane);
-        [[maybe_unused]] iq2r_u32x3 ext_words{};
-        if constexpr(Entries==1024)
-        {
-            ext_words=iq2r_load_quad_ext<2>(data,data_bytes,n_tile,swave,lane);
-            pending.ext=iq2r_quad_ext(ext_words,0);
-        }
         constexpr bool fast_v5=Entries==64 && (NT==16 || Signed);
-        if(new_expert)
+        if constexpr(Full)
         {
-            if constexpr(Signed) iq2r_v5_signed_book<512>(shared.codebook,aux,wave*64+lane);
-            else iq2r_v2_book_form<512,Entries>(shared.codebook,book_base,wave*64+lane);
-            if constexpr(!fast_v5)__syncthreads();
-        }
-        // For fast v5 this also protects the previous task's partials. The
-        // next item can load operands while other waves finish writing output.
-        if constexpr(fast_v5)__syncthreads();
-        IQ2RLevels levels=iq2r_levels<Classes,Entries>(pending.metadata);
-        uint32_t d_words[3];
-        if constexpr(fast_v5)
-        {
+            // Issue the next activation and packed weight before decoding
+            // the current K128. The K768 partials still accumulate in order.
+            auto load_activation=[&](int step,IQ2RActivationFragment& a,uint32_t& scale) {
+                const int kt=swave*6+step;
+                *reinterpret_cast<opus::i32x4_t*>(a.bytes)=iq2r_scheduled_load_dwordx4(act_rsrc,act_off[0],kt*128,0);
+                *reinterpret_cast<opus::i32x4_t*>(a.bytes+16)=iq2r_scheduled_load_dwordx4(act_rsrc,act_off[0],kt*128+64,0);
+                scale=iq2r_buffer_load_u8(scale_rsrc,scale_off[0],kt*4,0);
+            };
+            IQ2RCompressedQuad next=iq2r_scheduled_load_quad<2,Entries>(data,data_bytes,base,lane);
+            iq2r_v5_signed_book<512,true>(shared.codebook,aux,wave*64+lane);
+            uint32_t d_words[3];
 #pragma unroll
-            for(int q=0;q<3;++q)
-                d_words[q]=iq2r_scheduled_buffer_load1(d_rsrc,d_off,(swave*3+q)*64,0);
-        }
-        constexpr int IterUnroll=fast_v5 ? 6 : 1;
-#pragma unroll IterUnroll
-        for(int iteration=0;iteration<6;++iteration)
-        {
-            const int kt=swave*6+iteration;
-            IQ2RActivationFragment a[MAtoms]={};uint32_t sa[MAtoms];
+            for(int j=0;j<3;++j)
+                d_words[j]=iq2r_scheduled_buffer_load1(d_rsrc,d_off,(swave*3+j)*64,0);
+            IQ2RActivationFragment next_a;
+            uint32_t next_scale;
+            load_activation(0,next_a,next_scale);
+            __syncthreads();
+            IQ2RLevels levels{};
 #pragma unroll
-            for(int m=0;m<MAtoms;++m)
+            for(int i=0;i<6;++i)
             {
-                if(m>=active_m) continue;
-                *reinterpret_cast<opus::i32x4_t*>(a[m].bytes)=iq2r_scheduled_load_dwordx4(act_rsrc,act_off[m],kt*128,0);
-                *reinterpret_cast<opus::i32x4_t*>(a[m].bytes+16)=iq2r_scheduled_load_dwordx4(act_rsrc,act_off[m],kt*128+64,0);
-                sa[m]=iq2r_buffer_load_u8(scale_rsrc,scale_off[m],kt*4,0);
+                const IQ2RCompressedQuad compressed=next;
+                const IQ2RActivationFragment a=next_a;
+                const uint32_t sa=next_scale;
+                if(i<5)
+                {
+                    load_activation(i+1,next_a,next_scale);
+                    next=iq2r_scheduled_load_quad<2,Entries>(data,data_bytes,base+(i+1)*kV5QuadBytes,lane);
+                }
+                glm53_cross_k_decode_mfma<MAtoms,Classes,Entries,Signed>(
+                    compressed,next,shared.codebook,d_words[i/2],&a,&sa,accumulators,
+                    active_m,pending_book,i==0,i<5,levels,nullptr);
             }
-            // d word of this K256, loaded with the activations.
-            const uint32_t bases=fast_v5 ? d_words[iteration/2]
-                                         : iq2r_scheduled_buffer_load1(d_rsrc,d_off,(kt/2)*64,0);
-            const IQ2RCompressedQuad compressed=pending;
-            if(iteration<5) {
-                base+=(Entries==64 ? kV5QuadBytes : kQuadBytes);
-                pending=iq2r_scheduled_load_quad<2,Entries>(data,data_bytes,base,lane);
-                if constexpr(Entries==1024)pending.ext=iq2r_quad_ext(ext_words,iteration+1);
+        }
+        else
+        {
+            IQ2RCompressedQuad pending=iq2r_scheduled_load_quad<2,Entries>(data,data_bytes,base,lane);
+            [[maybe_unused]] iq2r_u32x3 ext_words{};
+            if constexpr(Entries==1024)
+            {
+                ext_words=iq2r_load_quad_ext<2>(data,data_bytes,n_tile,swave,lane);
+                pending.ext=iq2r_quad_ext(ext_words,0);
             }
-            glm53_cross_k_decode_mfma<MAtoms,Classes,Entries,Signed>(compressed,pending,shared.codebook,bases,a,sa,accumulators,active_m,pending_book,iteration==0,iteration<5,levels,nullptr);
+            if(new_expert)
+            {
+                if constexpr(Signed) iq2r_v5_signed_book<512,true>(shared.codebook,aux,wave*64+lane);
+                else iq2r_v2_book_form<512,Entries>(shared.codebook,book_base,wave*64+lane);
+                if constexpr(!fast_v5)__syncthreads();
+            }
+            // For fast v5 this also protects the previous task's partials. The
+            // next item can load operands while other waves finish writing output.
+            if constexpr(fast_v5)__syncthreads();
+            IQ2RLevels levels=iq2r_levels<Classes,Entries>(pending.metadata);
+            uint32_t d_words[3];
+            if constexpr(fast_v5)
+            {
+#pragma unroll
+                for(int q=0;q<3;++q)
+                    d_words[q]=iq2r_scheduled_buffer_load1(d_rsrc,d_off,(swave*3+q)*64,0);
+            }
+            constexpr int IterUnroll=fast_v5 ? 6 : 1;
+#pragma unroll IterUnroll
+            for(int iteration=0;iteration<6;++iteration)
+            {
+                const int kt=swave*6+iteration;
+                IQ2RActivationFragment a[MAtoms]={};uint32_t sa[MAtoms];
+#pragma unroll
+                for(int m=0;m<MAtoms;++m)
+                {
+                    if(m>=active_m) continue;
+                    *reinterpret_cast<opus::i32x4_t*>(a[m].bytes)=iq2r_scheduled_load_dwordx4(act_rsrc,act_off[m],kt*128,0);
+                    *reinterpret_cast<opus::i32x4_t*>(a[m].bytes+16)=iq2r_scheduled_load_dwordx4(act_rsrc,act_off[m],kt*128+64,0);
+                    sa[m]=iq2r_buffer_load_u8(scale_rsrc,scale_off[m],kt*4,0);
+                }
+                // d word of this K256, loaded with the activations.
+                const uint32_t bases=fast_v5 ? d_words[iteration/2]
+                                             : iq2r_scheduled_buffer_load1(d_rsrc,d_off,(kt/2)*64,0);
+                const IQ2RCompressedQuad compressed=pending;
+                if(iteration<5) {
+                    base+=(Entries==64 ? kV5QuadBytes : kQuadBytes);
+                    pending=iq2r_scheduled_load_quad<2,Entries>(data,data_bytes,base,lane);
+                    if constexpr(Entries==1024)pending.ext=iq2r_quad_ext(ext_words,iteration+1);
+                }
+                glm53_cross_k_decode_mfma<MAtoms,Classes,Entries,Signed>(compressed,pending,shared.codebook,bases,a,sa,accumulators,active_m,pending_book,iteration==0,iteration<5,levels,nullptr);
+            }
         }
         if constexpr(fast_v5)
         {
@@ -3821,9 +4161,10 @@ struct Glm53GateShape { bool tp4; int entries; bool signed_lookup; };
 Glm53GateShape glm53_gate_shape(const aiter_tensor_t& data, const aiter_tensor_t& auxiliary)
 {
     // A load-time, size-preserving transform has a distinct tensor
-    // type and shape. Byte-packed checkpoint tensors retain their ABI.
+    // type and shape. Pair the K tiles so an old signed gate cannot be
+    // consumed with the permuted table. Byte-packed checkpoints retain their ABI.
     if(data.dtype()==AITER_DTYPE_i32 && data.dim()==4 && data.size(0)==kGlm53Experts &&
-       (data.size(1)==16 || data.size(1)==8) && data.size(2)==48 && data.size(3)==iq2r_quad_bytes<64>()/4 &&
+       (data.size(1)==16 || data.size(1)==8) && data.size(2)==24 && data.size(3)==iq2r_quad_bytes<64>()/2 &&
        auxiliary.dtype()==AITER_DTYPE_u8 && auxiliary.dim()==2 && auxiliary.size(0)==kGlm53Experts &&
        auxiliary.size(1)==glm53_auxiliary_bytes(data.size(1)*64,kGlm53Hidden,4,64))
         return {data.size(1)==16,64,true};
@@ -4068,10 +4409,11 @@ void iq2r_glm53_gate_out(const aiter_tensor_t& activations,
     HipDeviceGuard device_guard(data.device_id);
     const bool full_grid = signed_lookup && !prefill && tokens >= 4;
     const auto launch =
-        full_grid && tp4 ? glm53_gate_decode_nobarrier_v2_kernel<16, C, 64, true, true> :
+        full_grid ? (tp4 ? glm53_gate_decode_nobarrier_v2_kernel<16, C, 64, true, true>
+                         : glm53_gate_decode_nobarrier_v2_kernel<8, C, 64, true, true>) :
         signed_lookup
             ? (prefill ? (tp4 ? glm53_gate_prefill_kernel<4, 8, 1, 6, 16, C, 64, true>
-                              : glm53_gate_prefill_kernel<4, 8, 4, 2, 8, C, 64, true>)
+                              : glm53_gate_prefill_kernel<4, 8, 1, 6, 8, C, 64, true>)
                        : (tp4 ? glm53_gate_decode_nobarrier_v2_kernel<16, C, 64, true>
                               : glm53_gate_decode_nobarrier_v2_kernel<8, C, 64, true>))
         : entries == 64
@@ -4093,8 +4435,8 @@ void iq2r_glm53_gate_out(const aiter_tensor_t& activations,
     // gate quads with four waves per block, i.e. four blocks per task.
     const int routed_blocks = full_grid
         ? (tp4 ? 16 : 8) * std::min(8 * tokens, kGlm53Experts + (8 * tokens + 15) / 16)
-        : (signed_lookup && prefill && tp4)
-        ? 4 * std::min(8 * tokens, kGlm53Experts + (8 * tokens + 63) / 64)
+        : (signed_lookup && prefill)
+        ? (tp4 ? 4 : 2) * std::min(8 * tokens, kGlm53Experts + (8 * tokens + 63) / 64)
         : static_cast<int>(grid_multiplier) * static_cast<int>(get_num_cu_func());
     Glm53SharedArgs launch_sh = sh;
     int shared_blocks = 0;
@@ -4107,7 +4449,7 @@ void iq2r_glm53_gate_out(const aiter_tensor_t& activations,
         if(full_grid || routed_blocks + items <= 2 * static_cast<int>(get_num_cu_func()))
         {
             shared_blocks           = items;
-            launch_sh.routed_blocks = routed_blocks;
+            launch_sh.grid_split = full_grid ? shared_blocks : routed_blocks;
         }
     }
     hipLaunchKernelGGL(launch,
@@ -4151,28 +4493,37 @@ void iq2r_glm53_down_out(const aiter_tensor_t& activations,
     const int routes = static_cast<int>(activations.size(0));
     AITER_CHECK(routes >= 2 * kGlm53RouteSlots && routes <= 1024 * kGlm53RouteSlots,
                 "GLM-5.3 IQ2R decode down covers M2..1024");
-    glm53_check_tasks(tasks, task_count, (routes + 31) / 32 + std::min(routes, kGlm53Experts));
+    const bool gate_tasks = kernel == kGlm53DownGateTasks && (signed_lookup || (!tp4 && entries == 64));
+    const int rows_per_task = gate_tasks ? 16 : 32;
+    glm53_check_tasks(tasks, task_count, (routes + rows_per_task - 1) / rows_per_task +
+                      std::min(routes, kGlm53Experts));
     AITER_CHECK(output.dtype() == AITER_DTYPE_bf16 && output.dim() == 2 && output.size(0) == routes &&
                     output.size(1) == kGlm53Hidden,
                 "GLM-5.3 IQ2R down output must be BF16 [routes, 6144]");
-    AITER_CHECK(kernel == kGlm53DownSingle || (kernel == kGlm53DownOrdered && !tp4) || (kernel == kGlm53DownSingle2 && tp4),
+    AITER_CHECK(gate_tasks || kernel == kGlm53DownSingle || (kernel == kGlm53DownOrdered && !tp4) || (kernel == kGlm53DownSingle2 && tp4),
                 "GLM-5.3 IQ2R down kernel id");
     AITER_CHECK(grid_multiplier >= 1 && grid_multiplier <= 16, "GLM-5.3 IQ2R down grid multiplier");
     const aiter_tensor_t none{};
     const Glm53SharedArgs sh =
         glm53_shared_args(none, none, shared_down, shared_down_scales, scatter, shared_act, K, routes / kGlm53RouteSlots);
     HipDeviceGuard device_guard(data.device_id);
-    const int routed_blocks = static_cast<int>(grid_multiplier) * static_cast<int>(get_num_cu_func());
+    const int topk_rows = routes / kGlm53RouteSlots * kGlm53TopK;
+    const bool direct = gate_tasks && tp4 && routes == 8 * kGlm53RouteSlots &&
+                        reinterpret_cast<uintptr_t>(activations.data_ptr()) % 16 == 0 &&
+                        reinterpret_cast<uintptr_t>(scales.data_ptr()) % 16 == 0;
+    const int routed_blocks = gate_tasks
+        ? (direct ? 8 : tp4 ? 16 : 32) * std::min(topk_rows, kGlm53Experts + (topk_rows + 15) / 16)
+        : static_cast<int>(grid_multiplier) * static_cast<int>(get_num_cu_func());
     Glm53SharedArgs launch_sh = sh;
     int shared_blocks = 0;
     if(sh.down != nullptr)
     {
         const int tokens = routes / kGlm53RouteSlots, rows = 16 * glm53_shared_ma(tokens);
         const int items  = (tokens + rows - 1) / rows * 48;
-        if(signed_lookup || routed_blocks + items <= 2 * static_cast<int>(get_num_cu_func()))
+        if(gate_tasks || signed_lookup || routed_blocks + items <= 2 * static_cast<int>(get_num_cu_func()))
         {
             shared_blocks           = items;
-            launch_sh.routed_blocks = routed_blocks;
+            launch_sh.grid_split = gate_tasks ? shared_blocks : routed_blocks;
         }
     }
     const dim3 grid(routed_blocks + shared_blocks);
@@ -4199,7 +4550,22 @@ void iq2r_glm53_down_out(const aiter_tensor_t& activations,
     else                                                                                                \
         hipLaunchKernelGGL((glm53_down_tp8_ordered_kernel<4, 2, 2, 8, 4, C, E>),                        \
                            grid, dim3(64, 4), 0, getCurrentHIPStream(), GLM53_DOWN_ARGS);
-    if(signed_lookup)
+    if(direct)
+    {
+        hipLaunchKernelGGL((glm53_down_tp4_kernel<4, 1, 4, 0, 1, 4, 3, C, 64, true, true>),
+                           grid, dim3(64, 4), 0, getCurrentHIPStream(), GLM53_DOWN_ARGS);
+    }
+    else if(gate_tasks && !tp4)
+    {
+        hipLaunchKernelGGL((glm53_down_tp8_ordered_kernel<4, 1, 1, 0, 1, C, 64, true>),
+                           grid, dim3(64, 4), 0, getCurrentHIPStream(), GLM53_DOWN_ARGS);
+    }
+    else if(gate_tasks)
+    {
+        hipLaunchKernelGGL((glm53_down_tp4_kernel<4, 1, 2, 0, 4, 4, 3, C, 64, true, true>),
+                           grid, dim3(64, 4), 0, getCurrentHIPStream(), GLM53_DOWN_ARGS);
+    }
+    else if(signed_lookup)
     {
         // Keep neighboring output tiles in linear task order. Regrouping these
         // blocks by XCD slowed the signed table at larger decode sizes.
@@ -4296,7 +4662,9 @@ static void glm53_down_reduce_impl(const aiter_tensor_t& activations,
                                 aiter_tensor_t& output,
                                 int64_t chunks,
                                 const aiter_tensor_t* shared_add,
-                                const aiter_tensor_t* output_order = nullptr)
+                                const aiter_tensor_t* output_order = nullptr,
+                                int64_t first_chunk = 0,
+                                int64_t end_chunk = 0)
 {
     const auto [K, entries, signed_lookup] = glm53_down_shape(activations, scales, data, auxiliary);
     glm53_check_device(
@@ -4315,7 +4683,22 @@ static void glm53_down_reduce_impl(const aiter_tensor_t& activations,
     AITER_CHECK(output.dtype() == AITER_DTYPE_bf16 && output.dim() == 2 && output.size(0) == tokens &&
                     output.size(1) == kGlm53Hidden,
                 "GLM-5.3 IQ2R prefill output must be BF16 [tokens, 6144]");
-    AITER_CHECK(chunks == 1 || chunks == 2, "GLM-5.3 IQ2R prefill down splits N into 1 or 2 chunks");
+    const bool adaptive_tp8 = chunks == 0 && K == 256 && entries == 64 &&
+                              tokens >= 1024 && output_order == nullptr;
+    const bool columns = end_chunk != 0;
+    if(columns)
+    {
+        const bool supported = (K == 512 && signed_lookup) || (K == 256 && !signed_lookup);
+        AITER_CHECK(supported && entries == 64 && shared_add && output_order &&
+                    tokens >= 2048 && tokens % 1024 == 0 &&
+                    (chunks == 2 || chunks == 4 || chunks == 8) &&
+                    first_chunk >= 0 && first_chunk < end_chunk && end_chunk <= chunks,
+                    "Invalid prefill column range");
+    }
+    AITER_CHECK(columns || adaptive_tp8 || chunks == 1 || chunks == 2, "GLM-5.3 IQ2R invalid prefill down split");
+    // Reduce each set of columns while its route outputs are still hot.
+    if(adaptive_tp8)
+        chunks = tokens <= 2048 ? 1 : tokens <= 6144 ? 2 : tokens <= 12288 ? 4 : 8;
     const __hip_bfloat16* add=nullptr;
     if(shared_add!=nullptr)
     {
@@ -4332,13 +4715,15 @@ static void glm53_down_reduce_impl(const aiter_tensor_t& activations,
     {
         glm53_check_device({output_order}, data);
         AITER_CHECK(add && tokens%16 == 0 && output_order->dtype() == AITER_DTYPE_i32 &&
-                        output_order->dim() == 1 && output_order->size(0) == tokens * 3 / 16,
-                    "IQ2R output order must be int32 with one entry per 64 KiB");
+                        output_order->dim() == 1 && (output_order->size(0) == tokens * 12 ||
+                        (!columns && output_order->size(0) == tokens * 3 / 16)),
+                    "IQ2R output order must be int32 with one entry per transfer block");
         order = static_cast<const int32_t*>(output_order->data_ptr());
     }
     HipDeviceGuard device_guard(data.device_id);
     const int cus = static_cast<int>(get_num_cu_func());
-    for(int chunk = 0; chunk < chunks; ++chunk)
+    if(!columns)end_chunk = chunks;
+    for(int chunk = first_chunk; chunk < end_chunk; ++chunk)
     {
 #define GLM53_PREFILL_DOWN(KERNEL, GRID, ...)                                                   \
     hipLaunchKernelGGL((KERNEL), dim3((GRID) * cus), dim3(64, 4), 0, getCurrentHIPStream(),      \
@@ -4367,8 +4752,23 @@ static void glm53_down_reduce_impl(const aiter_tensor_t& activations,
         if(signed_lookup)
         {
             const auto down = chunks == 1 ? glm53_down_prefill_tp4_kernel<4, 4, 8, 1, 4, 1, 3, C, 64, true>
-                                          : glm53_down_prefill_tp4_kernel<4, 4, 8, 1, 4, 2, 3, C, 64, true>;
+                            : chunks == 2 ? glm53_down_prefill_tp4_kernel<4, 4, 8, 1, 4, 2, 3, C, 64, true>
+                            : chunks == 4 ? glm53_down_prefill_tp4_kernel<4, 4, 8, 1, 4, 4, 3, C, 64, true>
+                                          : glm53_down_prefill_tp4_kernel<4, 4, 8, 1, 4, 8, 3, C, 64, true>;
             GLM53_PREFILL_DOWN(down, 16, static_cast<__hip_bfloat16*>(route_output.data_ptr()),
+                               routes, static_cast<int>(data.size(0)));
+        }
+        else if(adaptive_tp8 || columns)
+        {
+            const auto down = chunks == 1 ? glm53_down_prefill_tp8_kernel<4, 4, 4, 8, 1, 1, C, 64>
+                            : chunks == 2 ? glm53_down_prefill_tp8_kernel<4, 4, 4, 8, 1, 2, C, 64>
+                            : chunks == 4 ? glm53_down_prefill_tp8_kernel<4, 4, 4, 8, 1, 4, C, 64>
+                                          : glm53_down_prefill_tp8_kernel<4, 4, 4, 8, 1, 8, C, 64>;
+            // Each expert contributes at most one partial 64-row task.
+            // The wide block covers 768 columns. Round up to whole CU grids.
+            const int tasks_max = kGlm53Experts + (tokens * kGlm53TopK + 63) / 64;
+            const int grid = chunks >= 4 ? ((8 / chunks) * tasks_max + cus - 1) / cus : 8;
+            GLM53_PREFILL_DOWN(down, grid, static_cast<__hip_bfloat16*>(route_output.data_ptr()),
                                routes, static_cast<int>(data.size(0)));
         }
         else if(entries == 64)
@@ -4386,17 +4786,34 @@ static void glm53_down_reduce_impl(const aiter_tensor_t& activations,
 #undef GLM53_PREFILL_DOWNS
 #undef GLM53_PREFILL_DOWN
         const int width = kGlm53Hidden / static_cast<int>(chunks);
-        const auto reduce = order
-            ? (chunks == 1 ? glm53_reduce_chunk_kernel<1, kGlm53TopK, true, true>
-                           : glm53_reduce_chunk_kernel<2, kGlm53TopK, true, true>)
-            : add
-            ? (chunks == 1 ? glm53_reduce_chunk_kernel<1, kGlm53TopK, true>
-                           : glm53_reduce_chunk_kernel<2, kGlm53TopK, true>)
-            : (chunks == 1 ? glm53_reduce_chunk_kernel<1, kGlm53TopK, false>
-                           : glm53_reduce_chunk_kernel<2, kGlm53TopK, false>);
+        const auto select = [&]<bool Staged>() {
+            return columns && chunks == 2
+                ? glm53_reduce_chunk_kernel<2, kGlm53TopK, true, true, Staged, true>
+                : columns
+                ? (chunks == 4 ? glm53_reduce_chunk_kernel<4, kGlm53TopK, true, true, Staged>
+                               : glm53_reduce_chunk_kernel<8, kGlm53TopK, true, true, Staged>)
+                : order && output_order->size(0) == tokens * 12
+                ? (chunks == 1 ? glm53_reduce_chunk_kernel<1, kGlm53TopK, true, true, Staged, true>
+                               : glm53_reduce_chunk_kernel<2, kGlm53TopK, true, true, Staged, true>)
+                : order
+                ? (chunks == 1 ? glm53_reduce_chunk_kernel<1, kGlm53TopK, true, true, Staged>
+                               : glm53_reduce_chunk_kernel<2, kGlm53TopK, true, true, Staged>)
+                : add
+                ? (chunks == 1 ? glm53_reduce_chunk_kernel<1, kGlm53TopK, true, false, Staged>
+                               : chunks == 2 ? glm53_reduce_chunk_kernel<2, kGlm53TopK, true, false, Staged>
+                               : chunks == 4 ? glm53_reduce_chunk_kernel<4, kGlm53TopK, true, false, Staged>
+                                             : glm53_reduce_chunk_kernel<8, kGlm53TopK, true, false, Staged>)
+                : (chunks == 1 ? glm53_reduce_chunk_kernel<1, kGlm53TopK, false, false, Staged>
+                               : chunks == 2 ? glm53_reduce_chunk_kernel<2, kGlm53TopK, false, false, Staged>
+                               : chunks == 4 ? glm53_reduce_chunk_kernel<4, kGlm53TopK, false, false, Staged>
+                                             : glm53_reduce_chunk_kernel<8, kGlm53TopK, false, false, Staged>);
+        };
+        const bool staged = signed_lookup || adaptive_tp8 || columns;
+        const auto reduce = staged ? select.operator()<true>() : select.operator()<false>();
+        const int tile = staged ? 768 : 1024;
         hipLaunchKernelGGL(reduce,
-                           dim3(tokens * ((width + 1023) / 1024)),
-                           dim3(128),
+                           dim3(tokens * ((width + tile - 1) / tile)),
+                           dim3(staged ? 192 : 128),
                            0,
                            getCurrentHIPStream(),
                            static_cast<const __hip_bfloat16*>(route_output.data_ptr()),
@@ -4459,6 +4876,28 @@ void iq2r_glm53_down_reduce_add_ordered_out(const aiter_tensor_t& activations,
 {
     glm53_down_reduce_impl(activations, scales, data, auxiliary, tasks, task_count,
                            route_output, scatter, route_weights, output, chunks, &shared_add, &output_order);
+}
+
+void iq2r_glm53_down_reduce_columns_out(const aiter_tensor_t& activations,
+                                const aiter_tensor_t& scales,
+                                const aiter_tensor_t& data,
+                                const aiter_tensor_t& auxiliary,
+                                const aiter_tensor_t& tasks,
+                                const aiter_tensor_t& task_count,
+                                aiter_tensor_t& route_output,
+                                const aiter_tensor_t& scatter,
+                                const aiter_tensor_t& route_weights,
+                                aiter_tensor_t& output,
+                                int64_t chunks,
+                                const aiter_tensor_t& shared_add,
+                                const aiter_tensor_t& output_order,
+                                int64_t first_chunk,
+                                int64_t end_chunk)
+{
+    AITER_CHECK(end_chunk > 0, "TP8 column range must be non-empty");
+    glm53_down_reduce_impl(activations, scales, data, auxiliary, tasks, task_count,
+                           route_output, scatter, route_weights, output, chunks, &shared_add, &output_order,
+                           first_chunk, end_chunk);
 }
 
 } // namespace aiter

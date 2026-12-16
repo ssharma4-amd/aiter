@@ -79,6 +79,7 @@ def iq2r_glm53_prefill_sort_quant_out(
     output: Tensor,
     scales: Tensor,
     scratch: Tensor,
+    compact: bool = False,
 ) -> None: ...
 
 
@@ -211,11 +212,44 @@ def iq2r_glm53_down_reduce_add_ordered_out(
 ) -> None: ...
 
 
+@compile_ops("module_iq2r_moe", fc_name="iq2r_glm53_down_reduce_columns_out", develop=True)
+def iq2r_glm53_down_reduce_columns_out(
+    activations: Tensor,
+    scales: Tensor,
+    data: Tensor,
+    auxiliary: Tensor,
+    tasks: Tensor,
+    task_count: Tensor,
+    route_output: Tensor,
+    scatter: Tensor,
+    route_weights: Tensor,
+    output: Tensor,
+    chunks: int,
+    shared_add: Tensor,
+    output_order: Tensor,
+    first_chunk: int,
+    end_chunk: int,
+) -> None: ...
+
+
+@compile_ops("module_iq2r_moe", fc_name="iq2r_glm53_norm_halves_out", develop=True)
+def iq2r_glm53_norm_halves_out(
+    output: Tensor,
+    residual_out: Tensor,
+    input: Tensor,
+    residual: Tensor,
+    weight: Tensor,
+    epsilon: float,
+) -> None: ...
+
+
 __all__ = [
+    "iq2r_glm53_norm_halves_out",
     "iq2r_glm53_down_out",
     "iq2r_glm53_down_reduce_out",
     "iq2r_glm53_down_reduce_add_out",
     "iq2r_glm53_down_reduce_add_ordered_out",
+    "iq2r_glm53_down_reduce_columns_out",
     "iq2r_glm53_down_route9_out",
     "iq2r_glm53_gate_m1_out",
     "iq2r_glm53_gate_out",

@@ -46,6 +46,7 @@ from .ops.iq2r import (
     iq2r_glm53_down_out,
     iq2r_glm53_down_reduce_add_out,
     iq2r_glm53_down_reduce_add_ordered_out,
+    iq2r_glm53_down_reduce_columns_out,
     iq2r_glm53_down_reduce_out,
     iq2r_glm53_down_route9_out,
     iq2r_glm53_gate_m1_out,
@@ -87,6 +88,7 @@ _QUAD_SLICE_TILES = 6
 GATE_KERNELS = {"nobarrier": 1, "prefill": 2}
 # "single2": the TP4 single down built for two workgroups per CU.
 DOWN_KERNELS = {"ordered": 1, "single": 2, "single2": 3}
+_DOWN_GATE_TASKS = 4  # internal M16 dispatch, uses the gate task list
 
 
 # --------------------------------------------------------------------------
@@ -984,6 +986,7 @@ def iq2r_glm53_moe_out(
     shared_add: Tensor | None = None,
     shared_ready: torch.cuda.Event | None = None,
     output_order: Tensor | None = None,
+    column_plan=None,
     router: IQ2RGlm53Router | None = None,
 ) -> None:
     """Routed GLM-5.3 MoE on packed weights: ``output = sum_k w_k * expert_k(x)``,
@@ -1012,12 +1015,24 @@ def iq2r_glm53_moe_out(
         raise ValueError(
             f"the fused shared expert covers up to {MAX_DECODE_TOKENS} tokens, not {tokens}"
         )
-    if output_order is not None:
+    if column_plan is not None:
+        chunks, stops, ready = column_plan
+        if (tokens not in range(2048, 16385, 1024) or tokens > workspace.max_tokens
+                or workspace.intermediate_size not in (256, 512) or config is not None
+                or shared is not None or shared_add is None or output_order is None
+                or output_order.dtype != torch.int32 or output_order.device != output.device
+                or not output_order.is_contiguous() or output_order.shape != (tokens * 12,)
+                or chunks not in (2, 4, 8) or not stops or stops[-1] != chunks
+                or any(a >= b for a, b in zip((0, *stops), stops))
+                or not callable(ready)):
+            raise ValueError("invalid prefill column pipeline")
+    elif output_order is not None:
         if (shared_add is None or not MAX_DECODE_TOKENS < tokens <= workspace.max_tokens
                 or tokens % 16 or output_order.dtype != torch.int32
-                or output_order.shape != (tokens * 3 // 16,) or not output_order.is_contiguous()
+                or output_order.shape not in ((tokens * 3 // 16,), (tokens * 12,))
+                or not output_order.is_contiguous()
                 or output_order.device != output.device):
-            raise ValueError("output_order requires a prefill shared add and a 64 KiB slab permutation")
+            raise ValueError("output_order requires a prefill shared add and a 1 KiB or 64 KiB slab permutation")
     if shared_add is not None:
         if shared is not None:
             raise ValueError("a separate shared output cannot be combined with a fused expert")
@@ -1066,7 +1081,8 @@ def iq2r_glm53_moe_out(
         raise ValueError("GLM-5.3 IQ2R expects top-8 routing [tokens, 8]")
     if topk_weights.dtype != torch.float32 or not topk_weights.is_contiguous():
         raise ValueError("topk_weights must be contiguous float32")
-    if config is None:
+    auto_config = config is None
+    if auto_config:
         entries = iq2r_glm53_v2_codebook_entries(
             gate_up_auxiliary.shape[1],
             2 * workspace.intermediate_size,
@@ -1151,6 +1167,7 @@ def iq2r_glm53_moe_out(
         iq2r_glm53_prefill_sort_quant_out(
             hidden_states, ids, gather, scatter, tasks, count, quant, quant_scales,
             workspace.sort_scratch,
+            auto_config and entries == 64 and gate_up_data.dtype == torch.int32 and gate_up_data.ndim == 4,
         )  # fmt: skip
         iq2r_glm53_gate_out(
             quant, quant_scales, gate_up_data, gate_up_auxiliary, tasks, count,
@@ -1159,12 +1176,27 @@ def iq2r_glm53_moe_out(
         )  # fmt: skip
         if shared_ready is not None:
             torch.cuda.current_stream().wait_event(shared_ready)
+        # Zero selects the adaptive TP8 prefill launch. Keep explicit
+        # tuning and the ordinary byte-packed gate on their existing paths.
+        adaptive_tp8 = (
+            auto_config and workspace.intermediate_size == 256
+            and gate_up_data.dtype == torch.int32 and gate_up_data.ndim == 4
+            and output_order is None and tokens >= 1024
+        )
         down_args = (
             intermediate, intermediate_scales, down_data, down_auxiliary, tasks,
             count, workspace.route_output[:routes], scatter, topk_weights, output,
-            config.down_chunks,
+            0 if adaptive_tp8 else config.down_chunks,
         )  # fmt: skip
-        if shared_add is None:
+        if column_plan is not None:
+            start = 0
+            for index, end in enumerate(stops):
+                iq2r_glm53_down_reduce_columns_out(
+                    *down_args[:-1], chunks, shared_add, output_order, start, end
+                )
+                ready(index)
+                start = end
+        elif shared_add is None:
             iq2r_glm53_down_reduce_out(*down_args)
         elif output_order is None:
             iq2r_glm53_down_reduce_add_out(*down_args, shared_add)
@@ -1180,9 +1212,23 @@ def iq2r_glm53_moe_out(
         )  # fmt: skip
         return
     route_output = workspace.route_output[:routes]
+    down_id = DOWN_KERNELS[config.down_kernel]
+    if (
+        auto_config and shared is not None and 5 <= tokens <= 256
+        and (
+            (workspace.intermediate_size == 512 and down_data.dtype == torch.int32
+             and down_data.ndim == 4)
+            or (workspace.intermediate_size == 256 and gate_up_data.dtype == torch.int32
+                and gate_up_data.ndim == 4)
+        )
+    ):
+        # M16 tasks already describe all routed rows in sorted order.
+        # Splitting a long expert here avoids a second pass within a block.
+        tasks, count = gate_tasks, workspace.gate_task_count
+        down_id = _DOWN_GATE_TASKS
     iq2r_glm53_down_out(
         intermediate, intermediate_scales, down_data, down_auxiliary, tasks, count,
-        route_output, DOWN_KERNELS[config.down_kernel], config.down_grid, scatter,
+        route_output, down_id, config.down_grid, scatter,
         *shared_down_args,
     )  # fmt: skip
     iq2r_glm53_route_reduce_out(route_output, topk_weights, scatter, output)

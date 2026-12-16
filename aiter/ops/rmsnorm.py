@@ -677,6 +677,22 @@ def add_rmsnorm_quant(
 
 
 @compile_ops("module_rmsnorm_quant", develop=True)
+def add_rmsnorm_permuted_fp8(
+    q: Tensor,
+    scale: Tensor,
+    norm: Tensor,
+    input: Tensor,
+    residual_in: Tensor,
+    residual_out: Tensor,
+    weight: Tensor,
+    order: Tensor,
+    epsilon: float,
+) -> None:
+    """Quantize the BF16 result per row. An empty norm skips its BF16 store."""
+    ...
+
+
+@compile_ops("module_rmsnorm_quant", develop=True)
 def add_rmsnorm_permuted(
     out: Tensor,
     input: Tensor,
