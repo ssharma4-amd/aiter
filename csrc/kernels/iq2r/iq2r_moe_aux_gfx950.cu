@@ -408,6 +408,95 @@ __device__ __forceinline__ void glm53_sort_one_wave(
     }
 }
 
+// In decode with up to 512 tokens, scan counts and both task sizes together.
+// At most 4096 valid rows, 376 M32 and 496 M16 tasks. All three inclusive
+// prefixes fit in 31 bits. Keep the first histogram rank to avoid a second
+// atomic per route. Slot 8 is always appended in token order.
+template<int MaxTokens>
+__device__ __forceinline__ void glm53_sort_packed(
+    const int32_t* ids,int32_t* gather,int32_t* scatter,int32_t* tasks,
+    int32_t* count,int32_t* gate_tasks,int32_t* gate_count,int tokens,int shared)
+{
+    static_assert(MaxTokens<=512 && MaxTokens%32==0);
+    constexpr int Rounds=MaxTokens/32;
+    __shared__ int counters[257],offsets[257],waves[4];
+    const int t=threadIdx.x;
+    counters[t]=0;
+    if(t==0)counters[256]=0;
+    __syncthreads();
+    int rank[Rounds],bucket[Rounds];
+#pragma unroll
+    for(int i=0;i<Rounds;++i)
+    {
+        const int j=t+i*256;
+        if(j<tokens*8)
+        {
+            const unsigned id=ids[j];
+            bucket[i]=id<256?id:256;
+            rank[i]=atomicAdd(counters+bucket[i],1);
+        }
+    }
+    __syncthreads();
+    const int n=counters[t];
+    const int nd=(n+31)/32,ng=(n+15)/16;
+    const int word=n+(nd<<13)+(ng<<22);
+    // The four wave totals are consumed once, so one barrier suffices.
+    const int lane=t%64,wave=__builtin_amdgcn_readfirstlane(t/64);
+    int inclusive=word;
+#pragma unroll
+    for(int delta=1;delta<64;delta*=2)
+    {
+        const int prior=__shfl_up(inclusive,delta);
+        if(lane>=delta)inclusive+=prior;
+    }
+    if(lane==63)waves[wave]=inclusive;
+    __syncthreads();
+#pragma unroll
+    for(int w=0;w<3;++w)
+        if(wave>w)inclusive+=waves[w];
+    const int base=(inclusive&8191)-n;
+    offsets[t]=base;
+    if(t==255)
+    {
+        count[0]=(inclusive>>13)&511;
+        gate_count[0]=inclusive>>22;
+        offsets[256]=inclusive&8191;
+    }
+    __syncthreads();
+#pragma unroll
+    for(int i=0;i<Rounds;++i)
+    {
+        const int j=t+i*256;
+        if(j<tokens*8)
+        {
+            const int route=j+j/8;
+            const int sorted=offsets[bucket[i]]+rank[i]+(bucket[i]==256?tokens:0);
+            gather[sorted]=route;
+            scatter[route]=bucket[i]==256?-1:sorted;
+        }
+    }
+    for(int j=t;j<tokens;j+=256)
+    {
+        const int route=j*9+8,sorted=offsets[256]+j;
+        gather[sorted]=route;
+        scatter[route]=shared?sorted:-1;
+    }
+    for(int i=0;i<nd;++i)
+    {
+        const int p=(((inclusive>>13)&511)-nd+i)*3;
+        tasks[p]=base+i*32;
+        tasks[p+1]=min(n-i*32,32);
+        tasks[p+2]=t;
+    }
+    for(int i=0;i<ng;++i)
+    {
+        const int p=((inclusive>>22)-ng+i)*3;
+        gate_tasks[p]=base+i*16;
+        gate_tasks[p+1]=min(n-i*16,16);
+        gate_tasks[p+2]=t;
+    }
+}
+
 // CTA 0 sorts the routes while the other CTAs quantize each token once; the
 // gate GEMM gathers token rows through the sorted route order.
 __global__ __launch_bounds__(256) void glm53_sort_quant_kernel(
@@ -417,8 +506,10 @@ __global__ __launch_bounds__(256) void glm53_sort_quant_kernel(
     int shared)
 {
 #if defined(__gfx950__)
-    if(blockIdx.x==0 && tokens<=4)
+    if(blockIdx.x==0 && tokens<=8)
         glm53_sort_one_wave(ids,gather,scatter,tasks,count,gate_tasks,gate_count,tokens,shared);
+    else if(blockIdx.x==0 && tokens<=256)
+        glm53_sort_packed<256>(ids,gather,scatter,tasks,count,gate_tasks,gate_count,tokens,shared);
     else if(blockIdx.x==0)
         glm53_sort_routes(ids,gather,scatter,tasks,count,
             tokens*kGlm53RouteSlots,capacity,gate_tasks,gate_count,gate_capacity,shared);
@@ -436,47 +527,43 @@ __global__ __launch_bounds__(64) void glm53_route_reduce_kernel(
     __hip_bfloat16* __restrict__ output,int tokens)
 {
 #if defined(__gfx950__)
-    constexpr int Items=8,Batch=3;
-    constexpr int Columns=64*Items,Tiles=6144/Columns;
+    constexpr int Items=8,Columns=64*Items,Tiles=kGlm53Hidden/Columns;
     const int token=blockIdx.x/Tiles,tile=blockIdx.x%Tiles,lane=threadIdx.x;
     if(token>=tokens)return;
     const int column=tile*Columns+lane*Items;
-    const int r=lane<kGlm53RouteSlots?scatter[token*kGlm53RouteSlots+lane]:-1;
-    // Slot 8 (the shared expert, when fused) has weight 1.
-    const float w=lane<kGlm53TopK?route_weights[token*kGlm53TopK+lane]:1.0f;
-    int rows[9];float weights[9];
+    // All lanes read the same scatter entries and weights. Slot 8
+    // supplies the optional shared expert at unit weight.
+    int rows[kGlm53RouteSlots];
+    float weights[kGlm53RouteSlots];
 #pragma unroll
-    for(int i=0;i<9;++i){rows[i]=__shfl(r,i);weights[i]=__shfl(w,i);}
-    float acc[Items]={};
-#pragma unroll
-    for(int first=0;first<9;first+=Batch)
+    for(int i=0;i<kGlm53RouteSlots;++i)
     {
-        alignas(16) uint64_t packed[Batch][Items/4]={};
-#pragma unroll
-        for(int i=0;i<Batch;++i)
-            if(rows[first+i]>=0)
-                reinterpret_cast<uint4*>(packed[i])[0]=reinterpret_cast<const uint4*>(route_output+static_cast<int64_t>(rows[first+i])*6144+column)[0];
-        // Explicit register operands keep every independent load before conversion.
-        asm volatile("" : "+v"(packed[0][0]),"+v"(packed[0][1]),"+v"(packed[1][0]),"+v"(packed[1][1]),"+v"(packed[2][0]),"+v"(packed[2][1]));
-#pragma unroll
-        for(int i=0;i<Batch;++i)
-            if(rows[first+i]>=0)
-            {
-#pragma unroll
-                for(int group=0;group<Items/4;++group)
-                {
-                    union {uint64_t bits;__hip_bfloat16 values[4];} loaded;
-                    loaded.bits=packed[i][group];
-#pragma unroll
-                    for(int item=0;item<4;++item)
-                        acc[group*4+item]=fmaf(__bfloat162float(loaded.values[item]),weights[first+i],acc[group*4+item]);
-                }
-            }
+        rows[i]=scatter[token*kGlm53RouteSlots+i];
+        weights[i]=i<kGlm53TopK ? route_weights[token*kGlm53TopK+i] : 1.0f;
     }
-    opus::vector_t<opus::bf16_t,Items> result;
+    using Vec=opus::vector_t<opus::bf16_t,Items>;
+    Vec data[kGlm53RouteSlots]={};
 #pragma unroll
-    for(int i=0;i<Items;++i)result[i]=__builtin_bit_cast(opus::bf16_t,__float2bfloat16(acc[i]));
-    reinterpret_cast<uint4*>(output+static_cast<int64_t>(token)*6144+column)[0]=reinterpret_cast<uint4*>(&result)[0];
+    for(int q=0;q<kGlm53RouteSlots;++q)
+        if(rows[q]>=0)
+            data[q]=*reinterpret_cast<const Vec*>(route_output+static_cast<int64_t>(rows[q])*kGlm53Hidden+column);
+    // Keep all nine independent loads ahead of the ordered FP32 accumulation.
+    asm volatile("" : "+v"(data[0]), "+v"(data[1]), "+v"(data[2]),
+                      "+v"(data[3]), "+v"(data[4]), "+v"(data[5]),
+                      "+v"(data[6]), "+v"(data[7]), "+v"(data[8]));
+    float sums[Items]={};
+#pragma unroll
+    for(int q=0;q<kGlm53RouteSlots;++q)
+    {
+        if(rows[q]<0)continue;
+#pragma unroll
+        for(int c=0;c<Items;++c)
+            sums[c]=fmaf(static_cast<float>(data[q][c]),weights[q],sums[c]);
+    }
+    Vec packed;
+#pragma unroll
+    for(int i=0;i<Items;++i)packed[i]=__builtin_bit_cast(opus::bf16_t,__float2bfloat16(sums[i]));
+    *reinterpret_cast<Vec*>(output+static_cast<int64_t>(token)*6144+column)=packed;
 #endif
 }
 

@@ -1244,11 +1244,14 @@ __global__ __launch_bounds__(64*Waves,2) void glm53_gate_prefill_kernel(
         } reuse;
     };
     __shared__ Storage shared;
-    const int lane=threadIdx.x,wave=Signed ? __builtin_amdgcn_readfirstlane(threadIdx.y) : threadIdx.y,linear=wave*64+lane;
+    const unsigned lane=threadIdx.x,wave=Signed ? __builtin_amdgcn_readfirstlane(threadIdx.y) : threadIdx.y,linear=wave*64+lane;
     const int lane_row=lane%16,lane_group=lane/16;
     const int nt=task_count[0];
     int previous_expert=-1;
-    for(int work=blockIdx.x;work<nt*(NT/Waves);work+=gridDim.x)
+    // The signed TP4 grid covers the entire task bound. Other layouts
+    // run the persistent loop with their configured number of blocks.
+    const int stride=Signed && NT==16 ? nt*(NT/Waves) : static_cast<int>(gridDim.x);
+    for(int work=blockIdx.x;work<nt*(NT/Waves);work+=stride)
     {
         int index=work;
         if constexpr(XCD>0)
@@ -1259,7 +1262,12 @@ __global__ __launch_bounds__(64*Waves,2) void glm53_gate_prefill_kernel(
             index=die<tall?die*per+local:tall*per+(die-tall)*(per-1)+local;
         }
         int task=index%nt,output_tile=index/nt;
-        if constexpr(TaskGroup>0)
+        if constexpr(TaskGroup==1)
+        {
+            task=static_cast<unsigned>(index)/(NT/Waves);
+            output_tile=static_cast<unsigned>(index)%(NT/Waves);
+        }
+        else if constexpr(TaskGroup>0)
         {
             const int first=(index/(TaskGroup*(NT/Waves)))*TaskGroup;
             const int valid=min(TaskGroup,nt-first),local=index%(TaskGroup*(NT/Waves));
@@ -1278,7 +1286,7 @@ __global__ __launch_bounds__(64*Waves,2) void glm53_gate_prefill_kernel(
             else iq2r_v2_book_form<Threads,Entries>(shared.codebook,iq2r_v2_book_base_load<Threads,Entries>(aux,linear),linear);
             previous_expert=expert;
         }
-        if(linear<Rows)shared.row_ids[linear]=gather[begin+min(linear,count-1)]/9;
+        if(linear<Rows)shared.row_ids[linear]=gather[begin+min(int(linear),count-1)]/9;
         __syncthreads();
         uint32_t bases=0;
         const uint64_t* lane_book=shared.codebook;
@@ -1289,7 +1297,7 @@ __global__ __launch_bounds__(64*Waves,2) void glm53_gate_prefill_kernel(
 #pragma unroll
         for(int copy=0;copy<Copies;++copy)
         {
-            const int offset=(linear+copy*Threads)*16;
+            const unsigned offset=(linear+copy*Threads)*16;
             const int r=offset/128,col=(offset%128)^(((r>>1)&7)<<4);
             source_a[copy]=shared.row_ids[r]*6144+col;
         }
@@ -1879,7 +1887,13 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_prefill_tp4_ker
             index=die<tall?die*per+local:tall*per+(die-tall)*(per-1)+local;
         }
         int task=index%nt,output_tile=index/nt;
-        if constexpr(TaskGroup>0)
+        if constexpr(TaskGroup==1)
+        {
+            static_assert(Waves==4 && Groups%2==0, "Two 192-column groups per plane");
+            task=static_cast<unsigned>(index)/(6144/Columns/Chunks);
+            output_tile=static_cast<unsigned>(index)%(6144/Columns/Chunks);
+        }
+        else if constexpr(TaskGroup>0)
         {
             const int first=(index/(TaskGroup*(6144/Columns/Chunks)))*TaskGroup;
             const int valid=min(TaskGroup,nt-first),local=index%(TaskGroup*(6144/Columns/Chunks));
@@ -2001,10 +2015,16 @@ __global__ __launch_bounds__(64*Waves,Occupancy) void glm53_down_prefill_tp4_ker
                     for(int atom=0;atom<3;++atom)
                     {
                         const int out_col=n_block*16+atom*16+lane_group*4;
+                        // A pair of four-wave groups covers a 384-column plane.
+                        // Compute the plane once without dividing a lane index.
+                        const int plane=static_cast<unsigned>(n_tile*Groups+group)>>1;
+                        const int within=((group&1)*Waves+wave)*48+atom*16+lane_group*4;
+                        const int addr=Signed ? ((plane*M+row_base+lane_row)*384+within+m*(16*384))
+                                              : ((out_col/384)*M+row_base+out_r)*384+out_col%384;
                         opus::vector_t<opus::bf16_t,4> packed;
 #pragma unroll
                         for(int c=0;c<4;++c)packed[c]=__builtin_bit_cast(opus::bf16_t,__float2bfloat16(sum[m][atom][c]*iq2r_gain<Classes>(aux,auxiliary_bytes,0)));
-                        out_buffer.template store<4>(packed,glm53_row_offset(out_r<row_count,((out_col/384)*M+row_base+out_r)*384+out_col%384));
+                        out_buffer.template store<4>(packed,glm53_row_offset(out_r<row_count,addr));
                     }
                 }
             }
@@ -4029,7 +4049,7 @@ void iq2r_glm53_gate_out(const aiter_tensor_t& activations,
     HipDeviceGuard device_guard(data.device_id);
     const auto launch =
         signed_lookup
-            ? (prefill ? (tp4 ? glm53_gate_prefill_kernel<4, 8, 4, 2, 16, C, 64, true>
+            ? (prefill ? (tp4 ? glm53_gate_prefill_kernel<4, 8, 1, 6, 16, C, 64, true>
                               : glm53_gate_prefill_kernel<4, 8, 4, 2, 8, C, 64, true>)
                        : (tp4 ? glm53_gate_decode_nobarrier_v2_kernel<16, C, 64, true>
                               : glm53_gate_decode_nobarrier_v2_kernel<8, C, 64, true>))
@@ -4047,11 +4067,14 @@ void iq2r_glm53_gate_out(const aiter_tensor_t& activations,
                               : glm53_gate_prefill_kernel<4, 8, 4, 2, 8, C, 512>)
                        : (tp4 ? glm53_gate_decode_nobarrier_v2_kernel<16, C, 512>
                               : glm53_gate_decode_nobarrier_v2_kernel<8, C, 512>));
-    // The task count is bounded by the number of routes and by
-    // one partial task per expert plus the complete 16-row tasks.
+    // Allow one partial task per expert plus all complete tasks, with
+    // 16 rows in decode and 64 in prefill. TP4 prefill covers the 16
+    // gate quads with four waves per block, i.e. four blocks per task.
     const bool full_grid = signed_lookup && !prefill && tokens >= 4;
     const int routed_blocks = full_grid
         ? (tp4 ? 16 : 8) * std::min(8 * tokens, kGlm53Experts + (8 * tokens + 15) / 16)
+        : (signed_lookup && prefill && tp4)
+        ? 4 * std::min(8 * tokens, kGlm53Experts + (8 * tokens + 63) / 64)
         : static_cast<int>(grid_multiplier) * static_cast<int>(get_num_cu_func());
     Glm53SharedArgs launch_sh = sh;
     int shared_blocks = 0;
@@ -4313,8 +4336,8 @@ static void glm53_down_reduce_impl(const aiter_tensor_t& activations,
                                static_cast<__hip_bfloat16*>(route_output.data_ptr()), routes, static_cast<int>(data.size(0)));
         if(signed_lookup)
         {
-            const auto down = chunks == 1 ? glm53_down_prefill_tp4_kernel<4, 4, 8, 4, 4, 1, 3, C, 64, true>
-                                          : glm53_down_prefill_tp4_kernel<4, 4, 8, 4, 4, 2, 3, C, 64, true>;
+            const auto down = chunks == 1 ? glm53_down_prefill_tp4_kernel<4, 4, 8, 1, 4, 1, 3, C, 64, true>
+                                          : glm53_down_prefill_tp4_kernel<4, 4, 8, 1, 4, 2, 3, C, 64, true>;
             GLM53_PREFILL_DOWN(down, 16, static_cast<__hip_bfloat16*>(route_output.data_ptr()),
                                routes, static_cast<int>(data.size(0)));
         }

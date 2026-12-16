@@ -391,10 +391,10 @@ def test_glm53_moe_explicit_configs(glm53_layer, tokens, config):
     _check_moe(actual, expected)
 
 
-@pytest.mark.parametrize("tokens", [2, 3, 4, 5])
+@pytest.mark.parametrize("tokens", [2, 3, 4, 5, 8, 9, 31, 32, 33, 128, 255, 256, 257])
 @pytest.mark.parametrize("shared", [False, True])
 def test_glm53_small_route_sort(tokens, shared):
-    """Check the single-wave sort, its fallback and a split gate task."""
+    """Check the wave and packed scans, fallback, and split tasks of both sizes."""
     from aiter.ops.iq2r import iq2r_glm53_sort_quant_out
 
     ws = IQ2RGlm53Workspace.allocate(tokens, 512, device="cuda")
@@ -433,7 +433,10 @@ def test_glm53_small_route_sort(tokens, shared):
         (16, ws.gate_tasks, ws.gate_task_count),
         (32, ws.tasks, ws.task_count),
     ]:
-        expected = [[0, tokens, 5]]
+        expected = [
+            [offset, min(rows, tokens - offset), 5]
+            for offset in range(0, tokens, rows)
+        ]
         count = tokens * 7 - 2
         for offset in range(0, count, rows):
             expected.append([tokens + offset, min(rows, count - offset), 17])
