@@ -18,6 +18,24 @@ void add_rmsnorm_quant(aiter_tensor_t& out,
                        bool gemma_norm         = false,
                        bool scale_layout_m32k4 = false);
 
+void add_rmsnorm_permuted_fp8(aiter_tensor_t& q,
+                               aiter_tensor_t& scale,
+                               aiter_tensor_t& norm,
+                               aiter_tensor_t& input,
+                               aiter_tensor_t& residual_in,
+                               aiter_tensor_t& residual_out,
+                               aiter_tensor_t& weight,
+                               aiter_tensor_t& order,
+                               double epsilon);
+
+void add_rmsnorm_permuted(aiter_tensor_t& out,
+                           aiter_tensor_t& input,
+                           aiter_tensor_t& residual_in,
+                           aiter_tensor_t& residual_out,
+                           aiter_tensor_t& weight,
+                           aiter_tensor_t& order,
+                           double epsilon);
+
 void add_rmsnorm(aiter_tensor_t& out,
                  aiter_tensor_t& input,
                  aiter_tensor_t& residual_in,
