@@ -80,15 +80,20 @@ __device__ __forceinline__ int glm53_block_scan(int x,int* waves)
     return x+prior;
 }
 
+// At most 576 chunks for 16384 tokens and nine route slots. Scan adjacent
+// pairs when one 512-thread block cannot cover every chunk independently.
+template<bool Pairs>
 __global__ __launch_bounds__(512) void glm53_sort_chunk_prefix(int32_t* histogram,int chunks)
 {
 #if defined(__gfx950__)
     __shared__ int waves[8];
-    const int expert=blockIdx.x,chunk=threadIdx.x;
+    const int expert=blockIdx.x,chunk=threadIdx.x*(Pairs ? 2 : 1);
     const int n=chunk<chunks?histogram[chunk*512+expert]:0;
-    const int prefix=glm53_block_scan(n,waves);
-    if(chunk<chunks)histogram[chunk*512+expert]=prefix-n;
-    if(chunk==511)histogram[chunks*512+expert]=prefix;
+    const int next=Pairs && chunk+1<chunks ? histogram[(chunk+1)*512+expert] : 0;
+    const int prefix=glm53_block_scan(n+next,waves);
+    if(chunk<chunks)histogram[chunk*512+expert]=prefix-n-next;
+    if(Pairs && chunk+1<chunks)histogram[(chunk+1)*512+expert]=prefix-next;
+    if(threadIdx.x==511)histogram[chunks*512+expert]=prefix;
 #endif
 }
 
@@ -336,6 +341,73 @@ __device__ __forceinline__ void glm53_sort_routes(
     }
 }
 
+// Single wave for 2..8 tokens. Each lane represents one of the eight
+// routed slots. A mask for each ID bit yields the equal and smaller keys.
+__device__ __forceinline__ void glm53_sort_one_wave(
+    const int32_t* ids,int32_t* gather,int32_t* scatter,
+    int32_t* tasks,int32_t* count,int32_t* gate_tasks,int32_t* gate_count,
+    int tokens,int shared)
+{
+    const int lane=threadIdx.x;
+    if(lane>=64)return;
+    const int id=lane<tokens*8 ? ids[lane] : -1;
+    const bool valid=static_cast<unsigned int>(id)<256;
+    const uint64_t active=__ballot(valid);
+    const uint64_t prior=(1ull<<lane)-1;
+    uint64_t less=0,same=active;
+#pragma unroll
+    for(int bit=7;bit>=0;--bit)
+    {
+        const bool has=(id>>bit)&1;
+        const uint64_t ones=__ballot(has);
+        less|=has ? (same&~ones) : 0;
+        same&=has ? ones : ~ones;
+    }
+    const int ordinal=__popcll(same&prior);
+    const int first=__popcll(less);
+    const int length=__popcll(same);
+    const int total=__popcll(active);
+    const uint64_t heads16=__ballot(valid && (ordinal&15)==0);
+    const uint64_t heads32=__ballot(valid && (ordinal&31)==0);
+    if(lane==0)
+    {
+        gate_count[0]=__popcll(heads16);
+        count[0]=__popcll(heads32);
+    }
+    if(lane<tokens)
+    {
+        const int slot=lane*9+8;
+        gather[total+lane]=slot;
+        scatter[slot]=shared ? total+lane : -1;
+    }
+    if(lane>=tokens*8)return;
+    const int slot=lane+lane/8;
+    if(!valid)
+    {
+        gather[total+tokens+__popcll(prior&~active)]=slot;
+        scatter[slot]=-1;
+        return;
+    }
+    const int sorted=first+ordinal;
+    gather[sorted]=slot;
+    scatter[slot]=sorted;
+    // Repeated IDs can produce more than 16 rows even at eight tokens.
+    if((ordinal&15)==0)
+    {
+        const int offset=(__popcll(heads16&less)+ordinal/16)*3;
+        gate_tasks[offset]=sorted;
+        gate_tasks[offset+1]=min(16,length-ordinal);
+        gate_tasks[offset+2]=id;
+    }
+    if((ordinal&31)==0)
+    {
+        const int offset=(__popcll(heads32&less)+ordinal/32)*3;
+        tasks[offset]=sorted;
+        tasks[offset+1]=min(32,length-ordinal);
+        tasks[offset+2]=id;
+    }
+}
+
 // CTA 0 sorts the routes while the other CTAs quantize each token once; the
 // gate GEMM gathers token rows through the sorted route order.
 __global__ __launch_bounds__(256) void glm53_sort_quant_kernel(
@@ -345,7 +417,9 @@ __global__ __launch_bounds__(256) void glm53_sort_quant_kernel(
     int shared)
 {
 #if defined(__gfx950__)
-    if(blockIdx.x==0)
+    if(blockIdx.x==0 && tokens<=4)
+        glm53_sort_one_wave(ids,gather,scatter,tasks,count,gate_tasks,gate_count,tokens,shared);
+    else if(blockIdx.x==0)
         glm53_sort_routes(ids,gather,scatter,tasks,count,
             tokens*kGlm53RouteSlots,capacity,gate_tasks,gate_count,gate_capacity,shared);
     else
@@ -553,7 +627,7 @@ void iq2r_glm53_sort_quant_out(const aiter_tensor_t& input,
     HIP_CALL_LAUNCH(hipGetLastError());
 }
 
-// Prefill front end for 2..4096 tokens. Route sort: per-chunk expert
+// Prefill front end for 2..16384 tokens. Route sort: per-chunk expert
 // histograms, a column-wise prefix over chunks, an expert prefix that emits
 // M64 tasks, then a stable scatter. Each token row is quantized once.
 void iq2r_glm53_prefill_sort_quant_out(const aiter_tensor_t& input,
@@ -569,7 +643,7 @@ void iq2r_glm53_prefill_sort_quant_out(const aiter_tensor_t& input,
     iq2r_check_gfx950();
     constexpr int kTaskRows = 64;
     const int device        = input.device_id;
-    glm53_check_input(input, 2, 4096);
+    glm53_check_input(input, 2, 16384);
     const int tokens        = static_cast<int>(input.size(0));
     const int64_t routes    = static_cast<int64_t>(tokens) * kGlm53RouteSlots;
     glm53_check_routes({&topk_ids}, device, static_cast<int64_t>(tokens) * kGlm53TopK);
@@ -592,7 +666,8 @@ void iq2r_glm53_prefill_sort_quant_out(const aiter_tensor_t& input,
     hipLaunchKernelGGL(glm53_sort_histogram, dim3(chunks), dim3(256), 0, stream, ids, scatter, histogram, count);
     // One block per bucket: 256 experts and the invalid routes.
     hipLaunchKernelGGL(
-        glm53_sort_chunk_prefix, dim3(kGlm53Experts + 1), dim3(512), 0, stream, histogram, chunks);
+        (chunks > 512 ? glm53_sort_chunk_prefix<true> : glm53_sort_chunk_prefix<false>),
+        dim3(kGlm53Experts + 1), dim3(512), 0, stream, histogram, chunks);
     hipLaunchKernelGGL(glm53_sort_expert_prefix,
                        dim3(1),
                        dim3(512),

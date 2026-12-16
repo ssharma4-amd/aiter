@@ -118,4 +118,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("route_weights"),
           py::arg("output"),
           py::arg("chunks"));
+    m.def("iq2r_glm53_down_reduce_add_out",
+          &aiter::iq2r_glm53_down_reduce_add_out,
+          py::arg("activations"),
+          py::arg("scales"),
+          py::arg("data"),
+          py::arg("auxiliary"),
+          py::arg("tasks"),
+          py::arg("task_count"),
+          py::arg("route_output"),
+          py::arg("scatter"),
+          py::arg("route_weights"),
+          py::arg("output"),
+          py::arg("chunks"),
+          py::arg("shared_add"));
+
 }

@@ -44,6 +44,7 @@ from .jit.utils.chip_info import get_gfx_runtime as get_gfx
 from .ops.iq2r_format import iq2r_data_bytes
 from .ops.iq2r import (
     iq2r_glm53_down_out,
+    iq2r_glm53_down_reduce_add_out,
     iq2r_glm53_down_reduce_out,
     iq2r_glm53_down_route9_out,
     iq2r_glm53_gate_m1_out,
@@ -70,7 +71,7 @@ DEFAULT_DECODE_TOKENS = 256  # untuned shapes switch to the prefill kernels abov
 # which leave the shared expert to the caller (the fused path covers up to
 # MAX_DECODE_TOKENS with the decode kernels, slower than a separate MLP).
 FUSED_SHARED_TOKENS = 256
-MAX_CHUNK_TOKENS = 4096
+MAX_CHUNK_TOKENS = 16384
 INTERMEDIATE_SIZES = (256, 512)  # TP8, TP4
 
 # Stored slabs (aiter/ops/iq2r_format.py): K tiles per slab and slab bytes of
@@ -968,6 +969,8 @@ def iq2r_glm53_moe_out(
     workspace: IQ2RGlm53Workspace,
     config: IQ2RGlm53Config | None = None,
     shared: IQ2RGlm53Shared | None = None,
+    shared_add: Tensor | None = None,
+    shared_ready: torch.cuda.Event | None = None,
 ) -> None:
     """Routed GLM-5.3 MoE on packed weights: ``output = sum_k w_k * expert_k(x)``,
     plus ``shared_expert(x)`` when ``shared`` is given (up to 1,024 tokens).
@@ -988,6 +991,26 @@ def iq2r_glm53_moe_out(
         raise ValueError(
             f"the fused shared expert covers up to {MAX_DECODE_TOKENS} tokens, not {tokens}"
         )
+    if shared_add is not None:
+        if shared is not None:
+            raise ValueError("a separate shared output cannot be combined with a fused expert")
+        if (
+            shared_add.shape != output.shape
+            or shared_add.dtype != torch.bfloat16
+            or shared_add.device != output.device
+            or not shared_add.is_contiguous()
+            or shared_add.data_ptr() == output.data_ptr()
+        ):
+            raise ValueError("shared_add must be a separate contiguous BF16 tensor matching output")
+        if tokens > workspace.max_tokens or tokens <= MAX_DECODE_TOKENS:
+            iq2r_glm53_moe_out(
+                hidden_states, gate_up_data, gate_up_auxiliary, down_data, down_auxiliary,
+                topk_weights, topk_ids, output, workspace, config=config,
+            )
+            if shared_ready is not None:
+                torch.cuda.current_stream().wait_event(shared_ready)
+            output.add_(shared_add)
+            return
     if tokens > workspace.max_tokens:
         if config is not None:
             # Each chunk needs its own launch choice (the tail may be M1).
@@ -1097,11 +1120,17 @@ def iq2r_glm53_moe_out(
             gather, intermediate, intermediate_scales, GATE_KERNELS["prefill"],
             config.gate_grid, empty, empty, act,
         )  # fmt: skip
-        iq2r_glm53_down_reduce_out(
+        if shared_ready is not None:
+            torch.cuda.current_stream().wait_event(shared_ready)
+        down_args = (
             intermediate, intermediate_scales, down_data, down_auxiliary, tasks,
             count, workspace.route_output[:routes], scatter, topk_weights, output,
             config.down_chunks,
         )  # fmt: skip
+        if shared_add is None:
+            iq2r_glm53_down_reduce_out(*down_args)
+        else:
+            iq2r_glm53_down_reduce_add_out(*down_args, shared_add)
         return
 
     if config.down_kernel == "route9":
