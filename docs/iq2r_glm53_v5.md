@@ -115,6 +115,16 @@ Opt-in layouts and schedules:
 The two signed layouts are bit-exact against the default. Prefill shared-add
 changes where the BF16 rounding happens.
 
+`ATOM_IQ2R_V5_COMM_OVERLAP=1` (TP4 prefill: overlaps the reductions with router
+slices and a permuted RMSNorm) is not bit-exact against the default on this
+branch. The overlap slices the shared expert's gate_up, and at 8K and 16K
+tokens the full GEMM dispatches to FlyDSL while the slices dispatch to ASM/CK.
+Leave it off until that is fixed.
+
+ATOM's torch.compile cache key does not include environment variables, while
+these switches are read in traced model code. When comparing settings, use a
+fresh compile cache (`/root/.cache`) for each set of switches.
+
 ## Correctness
 
 - `op_tests/test_iq2r_v5_format.py`: pack/unpack round trip, parity rejection,
