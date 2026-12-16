@@ -584,3 +584,40 @@ def test_merged_hessians_weight_trace_normalized_kinds():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_down_hessian_accumulator_matches_direct_sum(tmp_path):
+    from types import SimpleNamespace
+
+    from aiter.quantization.iq2r.glm5.calibrate import (
+        DownHessianAccumulator,
+        down_hessian_file,
+        routed_target,
+    )
+
+    config = SimpleNamespace(
+        first_k_dense_replace=1, num_hidden_layers=3, num_local_experts=4, moe_intermediate_size=8
+    )
+    acc = DownHessianAccumulator(config)
+    torch.manual_seed(0)
+    direct = {}
+    for layer in (1, 2):
+        for expert in range(4):
+            a = torch.randn(5 + expert, 8)
+            r = torch.rand(5 + expert)
+            acc.observe(routed_target(layer, "down"), expert, a, r)
+            # gate/up and forced observations are ignored
+            acc.observe(routed_target(layer, "gate_up"), expert, torch.randn(3, 16), torch.rand(3))
+            acc.observe(routed_target(layer, "down"), expert, torch.randn(2, 8), torch.ones(2), forced=True)
+            h = (a * r[:, None]).T @ (a * r[:, None]) / r.double().square().sum().float()
+            direct[layer, expert] = (h, len(r))
+    acc.save(tmp_path, {})
+    for layer in (1, 2):
+        payload = torch.load(tmp_path / down_hessian_file(layer), weights_only=True)
+        assert payload["H"].dtype == torch.float16 and payload["H"].shape == (4, 8, 8)
+        for expert in range(4):
+            h, n = direct[layer, expert]
+            got = payload["H"][expert].float() * payload["scale"][expert]
+            assert torch.allclose(got, h, rtol=2e-3, atol=1e-4)
+            assert float(payload["H"][expert].float().diagonal().mean()) == pytest.approx(1.0, rel=1e-3)
+            assert int(payload["n"][expert]) == n

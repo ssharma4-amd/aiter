@@ -40,6 +40,13 @@ input of every expert), in two buckets:
   kind's share of the corpus tokens (decision corpus v1.1's recipe), so a
   kind weighs by its text, not by its position count.
 
+``--down-hessian-dir`` captures, for the v4 down encode (``compile
+--down-hessian-dir``, the base of IQ2R-v5), every routed expert's
+router-weighted down-input second moment over all tokens of
+``--down-hessian-text-file`` (default ``--text-file``):
+H_e = sum r^2 a a^T / sum r^2 with a = act(gate x) * up x, stored per layer as
+``hdown-L{L}.pt`` (FP16, each expert divided by its mean diagonal).
+
 They are written as ``hessian-layer-NNNN.pt`` plus ``hessians.json`` (corpus
 hashes, counts and each file's digest); ``--output`` is then optional:
 
@@ -718,6 +725,105 @@ def save_hessians(
     return manifest
 
 
+# --------------------------------------------------------------------------
+# Per-expert down-input Hessians (compile --down-hessian-dir, IQ2R-v5 base)
+# --------------------------------------------------------------------------
+
+
+def down_hessian_file(layer: int) -> str:
+    return f"hdown-L{layer}.pt"
+
+
+class DownHessianAccumulator:
+    """Router-weighted down-input second moment per routed expert.
+
+    For expert e of a layer: H_e = sum_t r_t^2 a_t a_t^T / sum_t r_t^2 over
+    the tokens routed to it, a = act(gate x) * up x (the down projection's
+    input), r the routing weight. Sums are FP32 on each layer's device. It
+    takes ``GLM5CalibrationObserver``'s ``observe`` calls and keeps only the
+    unforced down inputs.
+    """
+
+    def __init__(self, config):
+        self.layers = range(config.first_k_dense_replace, config.num_hidden_layers)
+        self.experts = config.num_local_experts
+        self.width = config.moe_intermediate_size
+        self._layer_of = {routed_target(layer, "down"): layer for layer in self.layers}
+        self.sums: dict[int, Tensor] = {}
+        self.route2 = {layer: torch.zeros(self.experts, dtype=torch.float64) for layer in self.layers}
+        self.tokens = {layer: torch.zeros(self.experts, dtype=torch.float64) for layer in self.layers}
+        self.hit_counts: dict[str, Tensor] = {}
+
+    def observe(self, target, group, values, weights=None, *, forced=False) -> None:
+        layer = self._layer_of.get(target)
+        if layer is None or forced or values.shape[0] == 0:
+            return
+        x = values.reshape(-1, values.shape[-1]).float() * weights.reshape(-1, 1).float()
+        if layer not in self.sums:
+            self.sums[layer] = torch.zeros(
+                self.experts, self.width, self.width, dtype=torch.float32, device=x.device
+            )
+        self.sums[layer][group].addmm_(x.T, x)
+        self.route2[layer][group] += weights.double().square().sum().cpu()
+        self.tokens[layer][group] += x.shape[0]
+
+    def save(self, output_dir: str | os.PathLike[str], metadata: dict[str, Any]) -> dict[str, Any]:
+        """One file per layer: "H" [experts, I, I] FP16, each expert's H divided by
+        its mean diagonal ("scale"), plus "w2" (sum r^2) and "n" (routed tokens)."""
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        report = {}
+        for layer in self.layers:
+            h = self.sums.pop(layer, None)
+            if h is None:
+                raise RuntimeError(f"no tokens reached layer {layer}")
+            w2 = self.route2[layer]
+            h /= w2.clamp_min(1e-30).float().to(h.device)[:, None, None]
+            scale = h.diagonal(dim1=1, dim2=2).mean(-1)
+            h /= scale.clamp_min(1e-30)[:, None, None]
+            top = float(h.abs().amax())
+            if top >= 60000:
+                raise RuntimeError(f"layer {layer}: normalized down Hessian max {top} overflows FP16")
+            save_calibration(
+                {"H": h.half().cpu(), "scale": scale.cpu(), "w2": w2, "n": self.tokens[layer]},
+                output_dir / down_hessian_file(layer),
+            )
+            del h
+            n = self.tokens[layer]
+            report[layer] = {"routed_tokens_median": float(n.median()), "routed_tokens_min": float(n.min()),
+                             "normalized_max": top}
+        (output_dir / "report.json").write_text(json.dumps({**metadata, "layers": report}, indent=1))
+        return report
+
+
+def capture_glm5_down_hessians(
+    model,
+    tokenizer,
+    texts: list[str],
+    *,
+    sequence_length: int = SEQUENCE_LENGTH,
+    max_tokens: int = MAX_TOKENS,
+    device: torch.device | str | None = None,
+) -> tuple[DownHessianAccumulator, int]:
+    """Accumulate every routed expert's down-input Hessian over all tokens of
+    ``texts``. Returns the accumulator and the tokens fed."""
+
+    device = torch.device(device) if device is not None else model.device
+    accumulator = DownHessianAccumulator(model.config)
+    observer = GLM5CalibrationObserver(model, accumulator)
+    fed = 0
+    observer.install()
+    try:
+        with torch.inference_mode():
+            for input_ids in token_batches(tokenizer, texts, sequence_length, max_tokens):
+                observer.run(input_ids.to(device))
+                fed += input_ids.numel()
+                print(f"down hessians: {fed} tokens", flush=True)
+    finally:
+        observer.restore()
+    return accumulator, fed
+
+
 def save_calibration(payload: dict[str, Any], path: str | os.PathLike[str]) -> None:
     """Write the artifact atomically so an interrupted capture leaves no partial file."""
 
@@ -833,12 +939,18 @@ def calibrate_glm5(
     fp8_kernel_dir: str | os.PathLike[str] | None = None,
     hessian_dir: str | os.PathLike[str] | None = None,
     decision_text_file: str | os.PathLike[str] | None = None,
+    down_hessian_dir: str | os.PathLike[str] | None = None,
+    down_hessian_text_file: str | os.PathLike[str] | None = None,
+    down_hessian_max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Load the checkpoint, capture the corpus statistics and write the artifact
-    (``output``) and/or the layer Hessians (``hessian_dir``)."""
+    (``output``), the layer Hessians (``hessian_dir``) and/or the per-expert
+    down-input Hessians (``down_hessian_dir``; corpus ``down_hessian_text_file``,
+    default ``text_file``, every token of each text, up to
+    ``down_hessian_max_tokens`` in total, default no limit)."""
 
-    if output is None and hessian_dir is None:
-        raise ValueError("nothing to write: give an output and/or a hessian dir")
+    if output is None and hessian_dir is None and down_hessian_dir is None:
+        raise ValueError("nothing to write: give an output, a hessian dir and/or a down hessian dir")
     if decision_text_file is not None and hessian_dir is None:
         raise ValueError("the decision corpus is for the layer Hessians (hessian dir)")
 
@@ -935,6 +1047,20 @@ def calibrate_glm5(
                     "token-share weighted mean of trace-normalized kinds"
                 )
         payload["hessians"] = save_hessians(hessian_dir, buckets, hessian_metadata)
+    if down_hessian_dir is not None:
+        down_texts = load_texts(down_hessian_text_file) if down_hessian_text_file else texts
+        accumulator, fed = capture_glm5_down_hessians(
+            model,
+            tokenizer,
+            down_texts,
+            max_tokens=down_hessian_max_tokens or 1 << 62,
+            device=_INPUT_DEVICE,
+        )
+        payload["down_hessians"] = accumulator.save(
+            down_hessian_dir,
+            {**model_metadata, "corpus_sha256": corpus_digest(down_texts), "token_count": fed,
+             "sequence_length": SEQUENCE_LENGTH},
+        )
     return payload
 
 
@@ -970,15 +1096,38 @@ def main(argv: list[str] | None = None) -> int:
             "Hugging Face Hub access"
         ),
     )
+    parser.add_argument(
+        "--down-hessian-dir",
+        help=(
+            "also write per-expert down-input Hessians (hdown-L{L}.pt) for "
+            "compile --down-hessian-dir to this directory"
+        ),
+    )
+    parser.add_argument(
+        "--down-hessian-text-file",
+        help="corpus for the down Hessians (default: --text-file); every token is used",
+    )
+    parser.add_argument(
+        "--down-hessian-max-tokens",
+        type=int,
+        default=0,
+        help="token limit for the down Hessians (default 0: the whole corpus)",
+    )
     args = parser.parse_args(argv)
-    if args.output is None and args.hessian_dir is None:
-        parser.error("give --output and/or --hessian-dir")
+    if args.output is None and args.hessian_dir is None and args.down_hessian_dir is None:
+        parser.error("give --output, --hessian-dir and/or --down-hessian-dir")
     extra = {}
     if args.hessian_dir is not None:
         extra = {
             "hessian_dir": args.hessian_dir,
             "decision_text_file": args.decision_text_file,
         }
+    if args.down_hessian_dir is not None:
+        extra.update(
+            down_hessian_dir=args.down_hessian_dir,
+            down_hessian_text_file=args.down_hessian_text_file,
+            down_hessian_max_tokens=args.down_hessian_max_tokens,
+        )
     payload = calibrate_glm5(
         args.model_dir,
         args.text_file,
@@ -988,6 +1137,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     summary = {key: value for key, value in payload.items() if key != "targets"}
     summary["targets"] = len(payload.get("targets", {}))
+    summary.pop("down_hessians", None)
     if "hessians" in summary:
         summary["hessians"] = {
             k: v for k, v in summary["hessians"].items() if k != "files"

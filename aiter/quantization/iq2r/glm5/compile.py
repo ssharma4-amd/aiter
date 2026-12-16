@@ -36,7 +36,10 @@ damped by ``1.0 * mean(diag)``; the gains are fitted to the result. Scales,
 format and kernels are unchanged; down is not re-encoded. ``--ldlq-recipe v4``
 (``iq2r_v2_ldlq_v4``) also picks each 32-weight group's level by its LDLQ cost
 and re-fits the codebook to the LDLQ targets (rounds kept only if the cost
-drops); ``d`` and the format stay the same.
+drops); ``d`` and the format stay the same. ``--down-hessian-dir DIR`` (with
+``--ldlq-recipe v4``) re-encodes down with the same steps, each expert with
+its own router-weighted down-input Hessian (``hdown-L{L}.pt``); this is the
+base the IQ2R-v5 encode (``compile_v5``) is seeded from.
 
 Each process encodes on its first visible GPU; select it with
 HIP_VISIBLE_DEVICES. Layer files already in the output directory are checked
@@ -306,6 +309,61 @@ class GLM5Hessians:
         return iq2r_v2_ldlq_factor(hessian, _LDLQ_DAMP)
 
 
+@dataclass(frozen=True)
+class GLM5DownHessians:
+    """Per-expert down-input Hessians (``--down-hessian-dir``).
+
+    ``hdown-L{layer}.pt`` holds "H" [experts, I, I] (router-weighted
+    ``a a^T`` of the down input ``a = SiLU(gate x) * (up x)``, each divided by
+    its mean diagonal; FP16) and "scale" [experts] (that mean diagonal). An
+    expert no calibration token reached has no Hessian and uses the identity.
+    ``sha256`` identifies the files (name and size).
+    """
+
+    directory: Path
+    sha256: str
+
+    def load(self, layer: int) -> dict[str, Tensor]:
+        return torch.load(
+            self.directory / f"hdown-L{layer}.pt",
+            map_location="cpu",
+            weights_only=True,
+            mmap=True,
+        )
+
+    @staticmethod
+    def factor(
+        payload: dict[str, Tensor], expert: int, device: torch.device | str
+    ) -> IQ2RV2LdlqFactor:
+        raw = payload["H"][expert].to(device=device, dtype=torch.float64) * float(
+            payload["scale"][expert]
+        )
+        mean = float(raw.diagonal().mean())
+        if mean <= 0:
+            raw = torch.eye(raw.shape[0], device=device, dtype=torch.float64)
+            mean = 1.0
+        return iq2r_v2_ldlq_factor((raw / mean).float(), _LDLQ_DAMP)
+
+
+def load_glm5_down_hessians(
+    directory: str | os.PathLike[str], layout: GLM5Layout
+) -> GLM5DownHessians:
+    directory = Path(directory)
+    files = {
+        f"hdown-L{layer}.pt": (directory / f"hdown-L{layer}.pt")
+        for layer in range(layout.first_moe_layer, layout.layer_count)
+    }
+    missing = sorted(name for name, path in files.items() if not path.is_file())
+    if missing:
+        raise ValueError(f"{directory} lacks down Hessians {missing[:3]}...")
+    digest = hashlib.sha256(
+        json.dumps(
+            {name: path.stat().st_size for name, path in files.items()}, sort_keys=True
+        ).encode()
+    ).hexdigest()
+    return GLM5DownHessians(directory, digest)
+
+
 def load_glm5_hessians(
     directory: str | os.PathLike[str], layout: GLM5Layout
 ) -> GLM5Hessians:
@@ -558,6 +616,7 @@ def _encoding_metadata(
     entries: int = _CODEBOOK_ENTRIES,
     hessians: GLM5Hessians | None = None,
     ldlq_recipe: str = "v3",
+    down_hessians: GLM5DownHessians | None = None,
 ) -> dict[str, str]:
     """What decides the encoded bytes besides the source weights.
 
@@ -569,7 +628,13 @@ def _encoding_metadata(
     if hessians is not None:
         extra["iq2r_ldlq"] = json.dumps(
             {
-                "projections": ["gate_up"],
+                "projections": ["gate_up"] + (["down"] if down_hessians else []),
+                # down: per-expert Hessians, same damping and recipe
+                **(
+                    {"down_hessians_sha256": down_hessians.sha256}
+                    if down_hessians
+                    else {}
+                ),
                 "beta_decision": _LDLQ_BETA,
                 "damp": _LDLQ_DAMP,
                 "buckets": sorted(hessians.manifest["buckets"]),
@@ -722,15 +787,23 @@ def _encode_projection(
     entries: int = _CODEBOOK_ENTRIES,
     ldlq: IQ2RV2LdlqFactor | None = None,
     ldlq_recipe: str = "v3",
+    down_hessians: GLM5DownHessians | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Canonical IQ2R-v2 buffers ``(data, auxiliary)`` of every routed expert.
 
     ``ldlq``: the layer's factor; gate/up codewords are re-chosen with it.
     ``ldlq_recipe``: "v3" (iq2r_v2_ldlq) or "v4" (iq2r_v2_ldlq_v4: levels and
     codebook chosen with H as well).
+    ``down_hessians``: down is re-encoded with the v4 steps too, each expert
+    with its own down-input Hessian.
     """
     metadata = _projection_metadata(layout, projection, entries)
     data_rows, aux_rows = [], []
+    down_payload = (
+        down_hessians.load(layer)
+        if down_hessians is not None and projection == "down"
+        else None
+    )
     for expert in range(layout.expert_count):
         # gate/up is the interleaved matrix (gate0, up0, ...) with one codebook;
         # its gains are fitted to the gate and the up rows separately.
@@ -762,6 +835,14 @@ def _encode_projection(
                 book, enc = iq2r_v2_ldlq_v4(weight, enc, book, ldlq, _LEVELS)
             else:
                 enc = iq2r_v2_ldlq(weight, enc, book, ldlq, _LEVELS)
+        elif down_payload is not None:
+            book, enc = iq2r_v2_ldlq_v4(
+                weight,
+                enc,
+                book,
+                GLM5DownHessians.factor(down_payload, expert, device),
+                _LEVELS,
+            )
         gains = iq2r_v2_gains(
             weight,
             enc.reconstruction,
@@ -820,6 +901,7 @@ def _compile_layer(
     entries: int = _CODEBOOK_ENTRIES,
     hessians: GLM5Hessians | None = None,
     ldlq_recipe: str = "v3",
+    down_hessians: GLM5DownHessians | None = None,
 ) -> None:
     """Encode and pack one layer; write its layer files that do not exist yet."""
 
@@ -837,6 +919,7 @@ def _compile_layer(
             entries=entries,
             ldlq=factor,
             ldlq_recipe=ldlq_recipe,
+            down_hessians=down_hessians,
         )
         for projection in _PROJECTIONS
     ]
@@ -857,7 +940,13 @@ def _compile_layer(
         raise RuntimeError(f"layer {layer}: the packed layer does not round-trip")
     del canonical, repacked
     metadata = _encoding_metadata(
-        importance, iterations, sample_vectors, entries, hessians, ldlq_recipe
+        importance,
+        iterations,
+        sample_vectors,
+        entries,
+        hessians,
+        ldlq_recipe,
+        down_hessians,
     )
     for projection, data, auxiliary in zip(_PROJECTIONS, packed[::2], packed[1::2]):
         path = output_dir / _layer_file(layer, projection)
@@ -1000,6 +1089,7 @@ def compile_glm5_iq2r(
     codebook_entries: int = _CODEBOOK_ENTRIES,
     ldlq_hessian_dir: str | os.PathLike[str] | None = None,
     ldlq_recipe: str = "v3",
+    down_hessian_dir: str | os.PathLike[str] | None = None,
 ) -> Path | None:
     """Compile the selected MoE layers into ``output_dir`` on ``cuda:0``.
 
@@ -1010,6 +1100,8 @@ def compile_glm5_iq2r(
     ``ldlq_hessian_dir`` (Hessians from ``calibrate --hessian-dir``) turns on
     LDLQ for gate/up; ``ldlq_recipe`` "v4" also chooses the group levels and
     re-fits the codebook with H (iq2r_v2_ldlq_v4).
+    ``down_hessian_dir`` (per-expert down-input Hessians, hdown-L{L}.pt; needs
+    the v4 recipe) re-encodes down with the same v4 steps.
     ``diagnostic_uniform_importance``, ``iterations`` and ``sample_vectors``
     exist for tests; production builds keep the defaults.
     """
@@ -1062,8 +1154,21 @@ def compile_glm5_iq2r(
         raise ValueError(f"ldlq_recipe must be v3 or v4, got {ldlq_recipe!r}")
     if ldlq_recipe != "v3" and hessians is None:
         raise ValueError("ldlq_recipe v4 needs ldlq_hessian_dir")
+    if down_hessian_dir is not None and ldlq_recipe != "v4":
+        raise ValueError("down_hessian_dir needs ldlq_recipe v4")
+    down_hessians = (
+        load_glm5_down_hessians(down_hessian_dir, layout)
+        if down_hessian_dir is not None
+        else None
+    )
     encoding = _encoding_metadata(
-        importance, iterations, sample_vectors, codebook_entries, hessians, ldlq_recipe
+        importance,
+        iterations,
+        sample_vectors,
+        codebook_entries,
+        hessians,
+        ldlq_recipe,
+        down_hessians,
     )
     moe_layers = list(range(layout.first_moe_layer, layout.layer_count))
     selected_layers = (
@@ -1101,6 +1206,7 @@ def compile_glm5_iq2r(
                 entries=codebook_entries,
                 hessians=hessians,
                 ldlq_recipe=ldlq_recipe,
+                down_hessians=down_hessians,
             )
 
     if selected_layers != moe_layers:
@@ -1174,15 +1280,26 @@ def main(argv: list[str] | None = None) -> int:
         default="v3",
         help="v3: LDLQ re-chooses codewords; v4: also the group levels and the codebook (needs --ldlq)",
     )
+    parser.add_argument(
+        "--down-hessian-dir",
+        type=Path,
+        help="per-expert down-input Hessians (hdown-L{L}.pt); re-encodes down with the v4 steps (needs --ldlq-recipe v4)",
+    )
     args = parser.parse_args(argv)
     if args.ldlq != (args.hessian_dir is not None):
         parser.error("--ldlq and --hessian-dir go together")
     if args.ldlq_recipe != "v3" and not args.ldlq:
         parser.error("--ldlq-recipe v4 needs --ldlq")
+    if args.down_hessian_dir is not None and args.ldlq_recipe != "v4":
+        parser.error("--down-hessian-dir needs --ldlq-recipe v4")
     extra = (
         {}
         if not args.ldlq
-        else {"ldlq_hessian_dir": args.hessian_dir, "ldlq_recipe": args.ldlq_recipe}
+        else {
+            "ldlq_hessian_dir": args.hessian_dir,
+            "ldlq_recipe": args.ldlq_recipe,
+            "down_hessian_dir": args.down_hessian_dir,
+        }
     )
     config_path = compile_glm5_iq2r(
         args.model_dir,
@@ -1201,6 +1318,7 @@ if __name__ == "__main__":
 
 
 __all__ = [
+    "GLM5DownHessians",
     "GLM5Hessians",
     "GLM5Importance",
     "GLM5Layout",
@@ -1208,6 +1326,7 @@ __all__ = [
     "dequantize_block_fp8",
     "glm5_source_layout",
     "interleave_gate_up",
+    "load_glm5_down_hessians",
     "load_glm5_hessians",
     "load_glm5_importance",
 ]
