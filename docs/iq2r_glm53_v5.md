@@ -84,6 +84,16 @@ python3 -m aiter.quantization.iq2r.glm5.compile_v5 setup --base-dir $V4 --output
 re-encodes experts and compares every tensor. Checked on layer 40, experts
 0/77/200: the shipped v5 encode is reproduced bit for bit (12/12 tensors).
 
+The base checkpoint (`--base-dir`) comes from
+`compile --ldlq --ldlq-recipe v4 --codebook-entries 1024 --hessian-dir H --down-hessian-dir HD`.
+The down Hessians come from `calibrate --down-hessian-dir`.
+
+The base cannot be rebuilt bit for bit: the IQ2R-v2 codebook learner
+(`iq2r_v2_learn_codebook`) gives a slightly different codebook and `d` on each
+GPU run. On layer 40, about 10% of the `d` values differ between two runs, and
+the gains agree to about 1e-4. So `compile_v5` is exact given a base, but a
+rebuilt base is equivalent rather than identical.
+
 ## Serving (ATOM)
 
 The checkpoint's `iq2r_layout: glm53-packed-v5` selects the v5 path. The
