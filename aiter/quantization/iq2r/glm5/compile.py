@@ -33,7 +33,10 @@ layout ``glm53-packed-v3``); the default is the shipped 512 entries.
 (``iq2r_v2_ldlq``) after the normal encode, with each layer's Hessians from
 ``calibrate --hessian-dir``: ``H = H_all / tr + 1.0 * H_decision / tr``,
 damped by ``1.0 * mean(diag)``; the gains are fitted to the result. Scales,
-format and kernels are unchanged; down is not re-encoded.
+format and kernels are unchanged; down is not re-encoded. ``--ldlq-recipe v4``
+(``iq2r_v2_ldlq_v4``) also picks each 32-weight group's level by its LDLQ cost
+and re-fits the codebook to the LDLQ targets (rounds kept only if the cost
+drops); ``d`` and the format stay the same.
 
 Each process encodes on its first visible GPU; select it with
 HIP_VISIBLE_DEVICES. Layer files already in the output directory are checked
@@ -77,6 +80,7 @@ from aiter.ops.iq2r_v2 import (
     iq2r_v2_gains,
     iq2r_v2_ldlq,
     iq2r_v2_ldlq_factor,
+    iq2r_v2_ldlq_v4,
     iq2r_v2_learn_codebook,
     iq2r_v2_materialize,
     iq2r_v2_write_auxiliary,
@@ -553,6 +557,7 @@ def _encoding_metadata(
     sample_vectors: int,
     entries: int = _CODEBOOK_ENTRIES,
     hessians: GLM5Hessians | None = None,
+    ldlq_recipe: str = "v3",
 ) -> dict[str, str]:
     """What decides the encoded bytes besides the source weights.
 
@@ -569,6 +574,8 @@ def _encoding_metadata(
                 "damp": _LDLQ_DAMP,
                 "buckets": sorted(hessians.manifest["buckets"]),
                 "hessians_sha256": hessians.sha256,
+                # v3 keeps its shipped keys; v4 records the recipe
+                **({"recipe": ldlq_recipe} if ldlq_recipe != "v3" else {}),
             },
             sort_keys=True,
         )
@@ -714,10 +721,13 @@ def _encode_projection(
     sample_vectors: int,
     entries: int = _CODEBOOK_ENTRIES,
     ldlq: IQ2RV2LdlqFactor | None = None,
+    ldlq_recipe: str = "v3",
 ) -> tuple[Tensor, Tensor]:
     """Canonical IQ2R-v2 buffers ``(data, auxiliary)`` of every routed expert.
 
     ``ldlq``: the layer's factor; gate/up codewords are re-chosen with it.
+    ``ldlq_recipe``: "v3" (iq2r_v2_ldlq) or "v4" (iq2r_v2_ldlq_v4: levels and
+    codebook chosen with H as well).
     """
     metadata = _projection_metadata(layout, projection, entries)
     data_rows, aux_rows = [], []
@@ -748,7 +758,10 @@ def _encode_projection(
             entries=entries,
         )
         if ldlq is not None and projection == "gate_up":
-            enc = iq2r_v2_ldlq(weight, enc, book, ldlq, _LEVELS)
+            if ldlq_recipe == "v4":
+                book, enc = iq2r_v2_ldlq_v4(weight, enc, book, ldlq, _LEVELS)
+            else:
+                enc = iq2r_v2_ldlq(weight, enc, book, ldlq, _LEVELS)
         gains = iq2r_v2_gains(
             weight,
             enc.reconstruction,
@@ -806,6 +819,7 @@ def _compile_layer(
     sample_vectors: int,
     entries: int = _CODEBOOK_ENTRIES,
     hessians: GLM5Hessians | None = None,
+    ldlq_recipe: str = "v3",
 ) -> None:
     """Encode and pack one layer; write its layer files that do not exist yet."""
 
@@ -822,6 +836,7 @@ def _compile_layer(
             sample_vectors=sample_vectors,
             entries=entries,
             ldlq=factor,
+            ldlq_recipe=ldlq_recipe,
         )
         for projection in _PROJECTIONS
     ]
@@ -842,7 +857,7 @@ def _compile_layer(
         raise RuntimeError(f"layer {layer}: the packed layer does not round-trip")
     del canonical, repacked
     metadata = _encoding_metadata(
-        importance, iterations, sample_vectors, entries, hessians
+        importance, iterations, sample_vectors, entries, hessians, ldlq_recipe
     )
     for projection, data, auxiliary in zip(_PROJECTIONS, packed[::2], packed[1::2]):
         path = output_dir / _layer_file(layer, projection)
@@ -984,6 +999,7 @@ def compile_glm5_iq2r(
     sample_vectors: int = _SAMPLE_VECTORS,
     codebook_entries: int = _CODEBOOK_ENTRIES,
     ldlq_hessian_dir: str | os.PathLike[str] | None = None,
+    ldlq_recipe: str = "v3",
 ) -> Path | None:
     """Compile the selected MoE layers into ``output_dir`` on ``cuda:0``.
 
@@ -992,7 +1008,8 @@ def compile_glm5_iq2r(
     and returns its config path. A run over a subset returns None.
     ``codebook_entries`` (512 or 1024) selects the codebook size.
     ``ldlq_hessian_dir`` (Hessians from ``calibrate --hessian-dir``) turns on
-    LDLQ for gate/up.
+    LDLQ for gate/up; ``ldlq_recipe`` "v4" also chooses the group levels and
+    re-fits the codebook with H (iq2r_v2_ldlq_v4).
     ``diagnostic_uniform_importance``, ``iterations`` and ``sample_vectors``
     exist for tests; production builds keep the defaults.
     """
@@ -1041,8 +1058,12 @@ def compile_glm5_iq2r(
         if ldlq_hessian_dir is not None
         else None
     )
+    if ldlq_recipe not in ("v3", "v4"):
+        raise ValueError(f"ldlq_recipe must be v3 or v4, got {ldlq_recipe!r}")
+    if ldlq_recipe != "v3" and hessians is None:
+        raise ValueError("ldlq_recipe v4 needs ldlq_hessian_dir")
     encoding = _encoding_metadata(
-        importance, iterations, sample_vectors, codebook_entries, hessians
+        importance, iterations, sample_vectors, codebook_entries, hessians, ldlq_recipe
     )
     moe_layers = list(range(layout.first_moe_layer, layout.layer_count))
     selected_layers = (
@@ -1079,6 +1100,7 @@ def compile_glm5_iq2r(
                 sample_vectors=sample_vectors,
                 entries=codebook_entries,
                 hessians=hessians,
+                ldlq_recipe=ldlq_recipe,
             )
 
     if selected_layers != moe_layers:
@@ -1146,10 +1168,22 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="layer Hessians written by aiter.quantization.iq2r.glm5.calibrate --hessian-dir",
     )
+    parser.add_argument(
+        "--ldlq-recipe",
+        choices=("v3", "v4"),
+        default="v3",
+        help="v3: LDLQ re-chooses codewords; v4: also the group levels and the codebook (needs --ldlq)",
+    )
     args = parser.parse_args(argv)
     if args.ldlq != (args.hessian_dir is not None):
         parser.error("--ldlq and --hessian-dir go together")
-    extra = {} if not args.ldlq else {"ldlq_hessian_dir": args.hessian_dir}
+    if args.ldlq_recipe != "v3" and not args.ldlq:
+        parser.error("--ldlq-recipe v4 needs --ldlq")
+    extra = (
+        {}
+        if not args.ldlq
+        else {"ldlq_hessian_dir": args.hessian_dir, "ldlq_recipe": args.ldlq_recipe}
+    )
     config_path = compile_glm5_iq2r(
         args.model_dir,
         args.output_dir,
