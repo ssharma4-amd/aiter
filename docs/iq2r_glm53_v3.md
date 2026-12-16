@@ -262,7 +262,7 @@ FP8: exclude `*.mlp.shared_experts*` from online quantization).
 1,024-entry layers, every down kernel bit-exact), `test_iq2r_glm53_unpack.py`,
 `test_iq2r_glm5_compile.py` (17 passed, 512 and 1,024 builds) and ATOM's
 `tests/test_iq2r_moe_method.py` (27 passed). On the GLM-5.3 1,024-entry checkpoint
-(`/models/zai-org/GLM-5.3-IQ2Rv3-final`, built with the shipped calibration):
+(built with the shipped calibration):
 `pack(unpack(x)) == x` on layer 3, and the MoE on its TP4 and TP8 rank-0 shards
 matches the dense reference from the unpacked bytes at M = 1..1024 (relative RMSE at
 most 0.019, cosine at least 0.99983; 16 experts, random top-8 routing).
@@ -368,7 +368,7 @@ downs, TP8 scales in registers, the TP4 prefill down at two workgroups per CU, t
 single2 down (TP4 M8-16), and consumption-order loads in the M1 gate.
 
 **Open options** (not built): route9 with four routes per workgroup (four full 32 KB
-books, cross-workgroup top-8 sum) for M1-4; the redline-style split-K decode down
+books, cross-workgroup top-8 sum) for M1-4; a split-K decode down
 with a separate top-k reduction.
 
 ## Shared expert fused into the MoE launches
@@ -391,7 +391,7 @@ six-kernel MLP on a second stream, cost 3.48 ms on its own at c=1 (46 µs per la
 and the second stream hid only 1.4 ms of it. Serving it as PTPC FP8 (12.30 ms) or
 MXFP4 (12.43 ms) instead changed nothing: the cost is the separate launches, not the
 format. v1 avoided it by quantizing the shared expert to 2 bits as expert 256 inside
-the IQ2R kernels, which costs accuracy (AIME 49 vs 54, SWE 3 vs 19-26 in the redline
+the IQ2R kernels, which costs accuracy (AIME 49 vs 54, SWE 3 vs 19-26 in an earlier
 study).
 
 **Design.** The shared expert stays 8-bit and runs as route slot 8 of every token
@@ -527,7 +527,7 @@ signs of gate/up, so it costs no bits and no speed (the serving tables above app
 
 **Build.** Decision corpus v2 (`iq2r_v2_decision_corpus_v2.jsonl`, private corpus repo,
 8 kinds, 1.31M tokens; bucket weights = token shares), with its per-kind Hessians merged
-into the capture's `H_all`: `/models/zai-org/GLM-5.3-IQ2Rv3-ldlq-dv2` (234 GB), every
+into the capture's `H_all` (234 GB checkpoint), every
 matrix bit-exact. About 30 min per MoE layer per GPU (encode, LDLQ, checks).
 
 **Tasks, paired, native kernels, TP4** (FP8 KV, max-num-seqs 16): AIME-60 (T 1.0, top-p
@@ -539,13 +539,12 @@ LDLQ arms, on 2026-11-20.
 | | base (1,024 book) | LDLQ, decision corpus v2 | MXFP4 A4W4 |
 |---|---|---|---|
 | AIME-60 | 54, 54 | 55, 55 | 57, 57 |
-| AIME median output tokens | 23.6K, 22.6K | 15.4K, 14.6K | 14.9K, 12.5K |
 | AIME answers forced at the budget | 29, 28 | 20, 21 | 20, 21 |
 | SWE-bench Lite disc15 | 3, 7 | 8, 7 | 8, 5 |
 | Terminal-Bench 3-task subset | 11/15 | 12/15 | 12/15 |
 
 - LDLQ with the decision bucket removes most of the 1,024-only model's extra thinking
-  (median output 15K vs 23K tokens, as MXFP4) and lifts the 15 SWE tasks from 10 to 15
+  (output length back to MXFP4's level) and lifts the 15 SWE tasks from 10 to 15
   of 30.
 - These are small, hard-case subsets: SWE 15-task runs move by a few tasks, the TB2
   subset by about +-4 of 15. The full benchmarks (SWE-bench Lite 150, Terminal-Bench 2.0)

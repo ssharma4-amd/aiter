@@ -429,7 +429,7 @@ What the numbers say:
 - **29 tasks are too few to compare recipes:** the same checkpoint scored 19
   and 24 in two runs.
 - **Behaviour:** the 2-bit model takes more agent steps than MXFP4 (median 88
-  against 76 per task) and about 1.4x the output tokens; no collapses; about
+  against 76 per task); no collapses; about
   0.7% of replies switch to another script (none for MXFP4).
 - **The shared expert must stay FP8:** at 2 bits it cost AIME 54, 54 -> 49, 50
   and SWE-bench 29-task 3.
