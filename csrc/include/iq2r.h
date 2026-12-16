@@ -4,6 +4,7 @@
 #pragma once
 
 #include "aiter_tensor.h"
+#include <optional>
 
 namespace aiter {
 
@@ -36,6 +37,24 @@ void iq2r_glm53_m1_route_quant_out(const aiter_tensor_t& input,
                                    aiter_tensor_t& output,
                                    aiter_tensor_t& scales,
                                    int64_t shared);
+
+void iq2r_glm53_topk_sort_quant_out(
+    const aiter_tensor_t& input,
+    const aiter_tensor_t& logits,
+    const aiter_tensor_t& bias,
+    aiter_tensor_t& topk_weights,
+    aiter_tensor_t& topk_ids,
+    aiter_tensor_t& gather_indices,
+    aiter_tensor_t& scatter_indices,
+    aiter_tensor_t& tasks,
+    aiter_tensor_t& task_count,
+    aiter_tensor_t& output,
+    aiter_tensor_t& scales,
+    aiter_tensor_t& gate_tasks,
+    aiter_tensor_t& gate_task_count,
+    int64_t shared,
+    float routed_scaling_factor,
+    std::optional<aiter_tensor_t> num_valid_rows);
 
 void iq2r_glm53_sort_quant_out(const aiter_tensor_t& input,
                                const aiter_tensor_t& topk_ids,

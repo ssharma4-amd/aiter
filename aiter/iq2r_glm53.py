@@ -53,6 +53,7 @@ from .ops.iq2r import (
     iq2r_glm53_prefill_sort_quant_out,
     iq2r_glm53_route_reduce_out,
     iq2r_glm53_sort_quant_out,
+    iq2r_glm53_topk_sort_quant_out,
 )
 
 if TYPE_CHECKING:
@@ -957,6 +958,16 @@ class IQ2RGlm53Workspace:
         )
 
 
+@dataclass(frozen=True)
+class IQ2RGlm53Router:
+    """One-group FP32 biased sigmoid routing with normalized top-8 weights."""
+
+    logits: Tensor
+    bias: Tensor
+    scale: float
+    num_valid_rows: Tensor | None = None
+
+
 def iq2r_glm53_moe_out(
     hidden_states: Tensor,
     gate_up_data: Tensor,
@@ -971,6 +982,7 @@ def iq2r_glm53_moe_out(
     shared: IQ2RGlm53Shared | None = None,
     shared_add: Tensor | None = None,
     shared_ready: torch.cuda.Event | None = None,
+    router: IQ2RGlm53Router | None = None,
 ) -> None:
     """Routed GLM-5.3 MoE on packed weights: ``output = sum_k w_k * expert_k(x)``,
     plus ``shared_expert(x)`` when ``shared`` is given (up to 1,024 tokens).
@@ -980,6 +992,8 @@ def iq2r_glm53_moe_out(
     from :func:`iq2r_glm53_pack_v2`. Routes with an id outside 0..255
     contribute nothing. ``config`` overrides the tuned launch choice (used by
     the tuner); it must fit ``tokens``, and ``tokens`` must fit the workspace.
+    When `router` is supplied, the decode front end writes `topk_weights` and
+    `topk_ids` as output buffers before using them. This covers M=2..8.
     """
     # The gate and down kernel bodies are built for gfx950 only and are empty
     # on other targets, which would leave ``output`` unwritten.
@@ -987,6 +1001,11 @@ def iq2r_glm53_moe_out(
     if gfx != "gfx950":
         raise RuntimeError(f"GLM-5.3 IQ2R MoE requires gfx950, not {gfx}")
     tokens = hidden_states.shape[0]
+    if router is not None:
+        if not 2 <= tokens <= min(8, workspace.max_tokens) or shared_add is not None:
+            raise ValueError("IQ2R fused router needs a single decode batch of 2..8 tokens")
+        if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
+            raise ValueError("topk_ids must be contiguous int32 for fused routing")
     if shared is not None and tokens > MAX_DECODE_TOKENS:
         raise ValueError(
             f"the fused shared expert covers up to {MAX_DECODE_TOKENS} tokens, not {tokens}"
@@ -1060,6 +1079,8 @@ def iq2r_glm53_moe_out(
             problem = "the shared expert runs with the decode kernels only"
         if problem is not None:
             raise ValueError(f"{config} cannot run M={tokens}: {problem}")
+    if router is not None and config.gate_kernel == "prefill":
+        raise ValueError("IQ2R fused router requires a decode gate")
     routes = tokens * ROUTE_SLOTS
     ids = topk_ids.reshape(-1)
     gather = workspace.gather_indices[:routes]
@@ -1100,10 +1121,18 @@ def iq2r_glm53_moe_out(
         # each token row once; the gate gathers rows through ``gather``.
         tasks = tasks[: _task_capacity(routes, 32)]
         gate_tasks = workspace.gate_tasks[: _task_capacity(routes, 16)]
-        iq2r_glm53_sort_quant_out(
-            hidden_states, ids, gather, scatter, tasks, count, quant, quant_scales,
-            gate_tasks, workspace.gate_task_count, int(shared is not None),
-        )  # fmt: skip
+        if router is None:
+            iq2r_glm53_sort_quant_out(
+                hidden_states, ids, gather, scatter, tasks, count, quant, quant_scales,
+                gate_tasks, workspace.gate_task_count, int(shared is not None),
+            )  # fmt: skip
+        else:
+            iq2r_glm53_topk_sort_quant_out(
+                hidden_states, router.logits, router.bias, topk_weights, ids,
+                gather, scatter, tasks, count, quant, quant_scales,
+                gate_tasks, workspace.gate_task_count, int(shared is not None),
+                router.scale, router.num_valid_rows,
+            )  # fmt: skip
         iq2r_glm53_gate_out(
             quant, quant_scales, gate_up_data, gate_up_auxiliary, gate_tasks,
             workspace.gate_task_count, gather, intermediate, intermediate_scales,

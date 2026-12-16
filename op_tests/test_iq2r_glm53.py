@@ -391,6 +391,53 @@ def test_glm53_moe_explicit_configs(glm53_layer, tokens, config):
     _check_moe(actual, expected)
 
 
+@pytest.mark.parametrize("tokens", range(2, 9))
+@pytest.mark.parametrize("shared", [False, True])
+def test_glm53_router_sort_quant(tokens, shared):
+    """Compare every consumed field with separate biased top-k and decode preparation."""
+    from aiter.ops.iq2r import iq2r_glm53_sort_quant_out, iq2r_glm53_topk_sort_quant_out
+    from aiter.ops.topk import biased_grouped_topk
+
+    def buffers():
+        ws = IQ2RGlm53Workspace.allocate(tokens, 512, device="cuda")
+        return (
+            torch.empty((tokens, 8), dtype=torch.float32, device="cuda"),
+            torch.empty((tokens, 8), dtype=torch.int32, device="cuda"),
+            ws.gather_indices,
+            ws.scatter_indices,
+            ws.tasks,
+            ws.task_count,
+            ws.route_input_fp8[:tokens],
+            ws.route_input_scales[:tokens],
+            ws.gate_tasks,
+            ws.gate_task_count,
+        )
+
+    expected, actual = buffers(), buffers()
+    x = torch.randn((tokens, _HIDDEN), device="cuda", dtype=torch.bfloat16)
+    logits = torch.randn((tokens, _EXPERTS), device="cuda", dtype=torch.float32)
+    bias = torch.randn(_EXPERTS, device="cuda", dtype=torch.float32)
+    for valid_count in (None, tokens - 1, 0, tokens):
+        valid = None
+        if valid_count is not None:
+            valid = torch.tensor([valid_count], device="cuda", dtype=torch.int32)
+            logits.zero_()
+            bias.zero_()
+        if valid_count == tokens:
+            # Fewer than eight selectable experts exercises the synthetic IDs.
+            bias[:-4].fill_(-torch.inf)
+        biased_grouped_topk(logits, bias, *expected[:2], 1, 1, True, 2.5, valid)
+        iq2r_glm53_sort_quant_out(x, *expected[1:], int(shared))
+        iq2r_glm53_topk_sort_quant_out(
+            x, logits, bias, *actual, int(shared), 2.5, valid
+        )
+        for i, (ref, got) in enumerate(zip(expected, actual)):
+            if i in (4, 8):
+                end = expected[i + 1].item()
+                ref, got = ref[:end], got[:end]
+            assert torch.equal(ref.view(torch.uint8), got.view(torch.uint8)), i
+
+
 @pytest.mark.parametrize("tokens", [2, 3, 4, 5, 8, 9, 31, 32, 33, 128, 255, 256, 257])
 @pytest.mark.parametrize("shared", [False, True])
 def test_glm53_small_route_sort(tokens, shared):
