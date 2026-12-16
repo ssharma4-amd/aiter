@@ -3,9 +3,8 @@
 IQ2R-v5 is the latest 2-bit format for GLM-5.3's routed MoE experts (layers
 3-77, 256 experts, top-8, hidden 6144, intermediate 2048). It encodes the
 routed experts at **2.53 bits per weight** (against 2.28 for IQ2R-v2 in
-`docs/iq2r_glm53.md` and 2.41 for IQ2R-v3 in `docs/iq2r_glm53_v3.md`). Each
-expert matrix has a 64-entry codebook of 4-weight vectors (512 bytes per
-matrix). The scales keep IQ2R-v2's `c4e4q` layout: an E8M0 `d` per 256 weights,
+`docs/iq2r_glm53.md` and 2.41 for IQ2R-v3 in `docs/iq2r_glm53_v3.md`). Each expert matrix has a 64-entry codebook of 4-weight vectors (256 bytes per
+matrix; 1 KiB with four pre-scaled copies). The scales keep IQ2R-v2's `c4e4q` layout: an E8M0 `d` per 256 weights,
 a 4-bit level per 32, four pre-scaled codebook copies, and FP32 output gains.
 The shared expert, attention, dense layers and MTP layer keep their original
 128 x 128 block-FP8 weights.
@@ -22,7 +21,7 @@ Per weight:
 | `d`: 8 bits per 256 weights | 0.031 |
 | **total** | **2.531** |
 
-The 64 x 4 E4M3 codebook (512 B) and FP32 gains (8 B) add a negligible constant
+The 64 x 4 E4M3 codebook (256 B; 1 KiB across 4 pre-scaled copies) and FP32 gains (8 B) add a negligible constant
 per matrix (~2.535 b/w overall, ~229 GB for all 75 MoE layers' routed experts).
 
 Every sign byte (8 consecutive weights along K, i.e. two 4-weight vectors) must
