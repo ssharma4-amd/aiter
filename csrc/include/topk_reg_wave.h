@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+// Register-resident single-group top-k (one row per wave). topk_reg_kernel in
+// topk_softmax_kernels_group.cu runs it one row per workgroup; other kernels
+// (the IQ2R GLM-5.3 fused router) call topk_reg_wave on rows they stage.
 #pragma once
 
 #include "aiter_opus_plus.h"
 #include "hip_reduce.h"
 #include "topk_pad_rows.h"
 #include "warp_sort.h"
+#include <cstdint>
 
 #ifndef C_LOG2E
 #define C_LOG2E 1.44269504088896340736 // log2(e)
@@ -17,6 +21,11 @@ namespace aiter {
 // Compact form of the legacy wave64 DPP tie-priority table.
 constexpr int kLegacyTopKLocalBits      = 5;
 constexpr int kTopKRegMaxExpertsPerLane = 1 << kLegacyTopKLocalBits;
+// Candidates the register path stages before its fallback: one slot per lane
+// on wave64, two on wave32. At topk 16, one per lane on wave32 would overflow
+// on some random rows (E = 512 and 1024), and each such row takes the much
+// slower fallback below.
+constexpr int kTopKRegCandCap = 64;
 
 // Wave64 rank; its low five bits are the wave32 rank (permlanex16 for row_bcast).
 __device__ __forceinline__ int legacy_topk_lane_rank(int lane)
@@ -26,14 +35,14 @@ __device__ __forceinline__ int legacy_topk_lane_rank(int lane)
     return ((~lane) & 0x38) | bit2 | low2;
 }
 
-// Legacy float4 order: lane + 64 * round, then element 0..3.
+// Legacy float4 order: lane + WARP_SIZE * round, then element 0..3.
 __device__ __forceinline__ int legacy_topk_tie_rank(int expert_id)
 {
     if(expert_id < 0)
         return 0x7fffffff;
     const int vec4_id   = expert_id >> 2;
     const int lane      = vec4_id & (WARP_SIZE - 1);
-    const int local_pos = ((vec4_id >> 6) << 2) | (expert_id & 3);
+    const int local_pos = ((vec4_id / WARP_SIZE) << 2) | (expert_id & 3);
     return (legacy_topk_lane_rank(lane) << kLegacyTopKLocalBits) | local_pos;
 }
 
@@ -45,8 +54,70 @@ topk_candidate_better(float a_score, int a_id, float b_score, int b_id)
     return legacy_topk_tie_rank(a_id) < legacy_topk_tie_rank(b_id);
 }
 
+// warp_rank_desc over kSlots keys per lane: lane L holds slots L + s * WARP_SIZE,
+// and rank[s] counts the slots in [0, n) with a larger key.
+template <int kSlots>
+__device__ __forceinline__ void
+warp_rank_desc_slots(const uint64_t (&key)[kSlots], int (&rank)[kSlots], int n)
+{
+#pragma unroll
+    for(int s = 0; s < kSlots; ++s)
+        rank[s] = 0;
+    // n is wave-uniform; most rows fit in the first slot row.
+    if(n <= WARP_SIZE)
+    {
+        rank[0] = warp_rank_desc(key[0], n);
+        return;
+    }
+#pragma unroll
+    for(int t = 0; t < kSlots; ++t)
+    {
+        const uint32_t hi = uint32_t(key[t] >> 32), lo = uint32_t(key[t]);
+        const int cnt = min(n - t * WARP_SIZE, WARP_SIZE);
+#pragma unroll 8
+        for(int j = 0; j < cnt; ++j)
+        {
+            const uint64_t other = (uint64_t(uint32_t(__builtin_amdgcn_readlane(hi, j))) << 32) |
+                                   uint32_t(__builtin_amdgcn_readlane(lo, j));
+#pragma unroll
+            for(int s = 0; s < kSlots; ++s)
+                rank[s] += other > key[s] ? 1 : 0;
+        }
+    }
+}
+
+// warp_rank_desc over lanes [0, N); lanes past n_cand hold key 0 and never outrank.
+template <int N>
+__device__ __forceinline__ int warp_rank_desc_upto(uint64_t key)
+{
+    const uint32_t hi = uint32_t(key >> 32), lo = uint32_t(key);
+    int rank = 0;
+#pragma unroll
+    for(int j = 0; j < N; ++j)
+    {
+        const uint64_t other = (uint64_t(uint32_t(__builtin_amdgcn_readlane(hi, j))) << 32) |
+                               uint32_t(__builtin_amdgcn_readlane(lo, j));
+        rank += other > key ? 1 : 0;
+    }
+    return rank;
+}
+
+// w[0] + w[1] + ... + w[N - 1] over lanes, left to right; unused lanes must hold +0.0f.
+template <int N>
+__device__ __forceinline__ float lane_serial_sum(float w)
+{
+    float total = 0.0f;
+#pragma unroll
+    for(int i = 0; i < N; ++i)
+        total +=
+            __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, w), i));
+    return total;
+}
+
 // The caller admits this helper only when finite-only compaction found
-// between topk and WARP_SIZE candidates, one per lane.
+// between topk and kTopKRegCandCap candidates; lane L holds slots
+// L + s * WARP_SIZE.
+template <bool UNROLLED>
 __device__ __forceinline__ void emit_legacy_ordered_topk(float* cand_val,
                                                          int* cand_idx,
                                                          const float* sig_scores,
@@ -57,21 +128,56 @@ __device__ __forceinline__ void emit_legacy_ordered_topk(float* cand_val,
                                                          float routed_scaling_factor,
                                                          bool need_renorm)
 {
-    const int lane  = threadIdx.x;
-    const bool live = lane < n_cand;
-    const int ci    = live ? cand_idx[lane] : -1;
+    constexpr int kSlots = kTopKRegCandCap / WARP_SIZE;
+    const int lane       = threadIdx.x;
     // A larger key is further ahead: the score, then the lower legacy tie rank.
-    const uint64_t key =
-        live ? (uint64_t(float_order_key(cand_val[lane])) << 32) |
-                   uint32_t(~legacy_topk_tie_rank(ci))
-             : 0;
-    const int rank = warp_rank_desc(key, n_cand);
-    // Every lane has read its candidate before the slots are reused in order.
-    __builtin_amdgcn_wave_barrier();
-    if(live && rank < topk)
+    // Every lane reads its candidates before the slots are reused in order.
+    if constexpr(kSlots == 1)
     {
-        cand_val[rank] = sig_scores[ci];
-        cand_idx[rank] = ci;
+        const bool live    = lane < n_cand;
+        const int ci       = live ? cand_idx[lane] : -1;
+        const uint64_t key = live ? (uint64_t(float_order_key(cand_val[lane])) << 32) |
+                                        uint32_t(~legacy_topk_tie_rank(ci))
+                                  : 0;
+        const int rank     = UNROLLED && n_cand <= 8    ? warp_rank_desc_upto<8>(key)
+                             : UNROLLED && n_cand <= 16 ? warp_rank_desc_upto<16>(key)
+                                                        : warp_rank_desc(key, n_cand);
+        __builtin_amdgcn_wave_barrier();
+        if(live && rank < topk)
+        {
+            cand_val[rank] = sig_scores[ci];
+            cand_idx[rank] = ci;
+        }
+    }
+    else
+    {
+        int ci[kSlots];
+        uint64_t key[kSlots];
+#pragma unroll
+        for(int s = 0; s < kSlots; ++s)
+        {
+            const int slot  = lane + s * WARP_SIZE;
+            const bool live = slot < n_cand;
+            ci[s]           = live ? cand_idx[slot] : -1;
+            key[s]          = live ? (uint64_t(float_order_key(cand_val[slot])) << 32) |
+                                uint32_t(~legacy_topk_tie_rank(ci[s]))
+                                   : 0;
+        }
+        int rank[kSlots];
+        // Not wave32_rank_desc_dpp: that ranks all 32 * kSlots slots, while this
+        // stops at n_cand, so the common n_cand <= WARP_SIZE row takes one
+        // warp_rank_desc.
+        warp_rank_desc_slots(key, rank, n_cand);
+        __builtin_amdgcn_wave_barrier();
+#pragma unroll
+        for(int s = 0; s < kSlots; ++s)
+        {
+            if(ci[s] >= 0 && rank[s] < topk)
+            {
+                cand_val[rank[s]] = sig_scores[ci[s]];
+                cand_idx[rank[s]] = ci[s];
+            }
+        }
     }
     __builtin_amdgcn_wave_barrier();
 
@@ -81,9 +187,12 @@ __device__ __forceinline__ void emit_legacy_ordered_topk(float* cand_val,
     if(need_renorm)
     {
         // Preserve the legacy serial renormalization order.
-        for(int i = 0; i < topk; ++i)
-            total += __builtin_bit_cast(
-                float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, w), i));
+        if(UNROLLED && topk <= 8)
+            total = lane_serial_sum<8>(w);
+        else
+            for(int i = 0; i < topk; ++i)
+                total += __builtin_bit_cast(
+                    float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, w), i));
         if(total > 0.0f)
             w *= routed_scaling_factor / total;
         else
@@ -100,9 +209,9 @@ __device__ __forceinline__ void emit_legacy_ordered_topk(float* cand_val,
     }
 }
 
-// Each wave spans threadIdx.x and needs num_experts + 2 * WARP_SIZE
-// floats of private LDS. Padding and all ties follow grouped top-k.
-// Single-group top-k that keeps scores in VGPRs and preserves legacy ordering.
+// Single-group top-k for one row per wave that keeps scores in VGPRs and
+// preserves legacy ordering. sig_scores is the wave's private LDS: num_experts
+// floats, then kTopKRegCandCap candidate scores and kTopKRegCandCap ids.
 // For biased sigmoid the output weights are the pre-bias sigmoid (from LDS),
 // not (score - bias).
 template <typename DTYPE_I,
@@ -112,21 +221,20 @@ template <typename DTYPE_I,
           bool rowVec2,
           bool maskLastRound,
           typename DTYPE_B = DTYPE_I>
-__device__ __forceinline__ void topk_reg_wave(
-    DTYPE_I* __restrict__ gating_output,
-    const DTYPE_B* __restrict__ correction_bias,
-    float* __restrict__ topk_weights,
-    int* __restrict__ topk_ids,
-    const size_t stride_gating,
-    const size_t stride_tk,
-    const int num_experts,
-    const int topk,
-    const int num_tokens,
-    const float routed_scaling_factor,
-    const bool need_renorm,
-    const int* __restrict__ num_valid_rows,
-    int token_idx,
-    float* sig_scores)
+__device__ __forceinline__ void topk_reg_wave(DTYPE_I* __restrict__ gating_output,
+                                              const DTYPE_B* __restrict__ correction_bias,
+                                              float* __restrict__ topk_weights,
+                                              int* __restrict__ topk_ids,
+                                              const size_t stride_gating,
+                                              const size_t stride_tk,
+                                              const int num_experts,
+                                              const int topk,
+                                              const int num_tokens,
+                                              const float routed_scaling_factor,
+                                              const bool need_renorm,
+                                              const int* __restrict__ num_valid_rows,
+                                              const int token_idx,
+                                              float* sig_scores)
 {
     static constexpr int NVEC     = EXPERTS_PER_LANE / 2;
     static constexpr bool HAS_TAIL = (EXPERTS_PER_LANE % 2) != 0;
@@ -297,65 +405,104 @@ __device__ __forceinline__ void topk_reg_wave(
     __builtin_amdgcn_wave_barrier();
     // The lane-max pivot keeps every true winner before candidate sorting.
     float* cand_val = sig_scores + num_experts;
-    int* cand_idx   = reinterpret_cast<int*>(cand_val + WARP_SIZE);
+    int* cand_idx   = reinterpret_cast<int*>(cand_val + kTopKRegCandCap);
+
+    // Emit ranks by key, so slot order is free; wider lanes keep the scans to save VGPRs.
+    static constexpr bool BALLOT_SLOTS = EXPERTS_PER_LANE <= 8;
 
     float lmax = -INFINITY;
     for_each_owned([&](float& v, int) { lmax = dev_max_(lmax, v); });
+    const float sorted_lmax = warp_bitonic_merge_sort_to_reg(lmax, opus::number<WARP_SIZE>{});
     const float pivot =
-        __shfl(warp_bitonic_merge_sort_to_reg(lmax, opus::number<WARP_SIZE>{}), topk - 1);
-
-    // Rank candidates: all elements above the pivot first, then the ties, so a
-    // plateau at the pivot cannot hand out the same slot twice.
-    int my_gt = 0;
-    for_each_owned([&](float& v, int) { my_gt += v > pivot ? 1 : 0; });
-    int gt_base = my_gt;
-    warp_cumsum(gt_base, opus::number<WARP_SIZE>{});
-    const int n_gt = __builtin_amdgcn_readlane(gt_base, WARP_SIZE - 1);
-    gt_base -= my_gt;
-
-    int my_eq = 0;
-    for_each_owned([&](float& v, int) { my_eq += v == pivot ? 1 : 0; });
-    int eq_base = my_eq;
-    warp_cumsum(eq_base, opus::number<WARP_SIZE>{});
-    const int n_cand = n_gt + __builtin_amdgcn_readlane(eq_base, WARP_SIZE - 1);
-    eq_base += n_gt - my_eq;
-
-    if(pivot > -INFINITY && n_cand >= topk && n_cand <= WARP_SIZE)
+        BALLOT_SLOTS
+            ? __builtin_bit_cast(
+                  float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, sorted_lmax), topk - 1))
+            : __shfl(sorted_lmax, topk - 1);
+    int cand_slot[EXPERTS_PER_LANE];
+    int gt_base = 0, eq_base = 0, n_cand = 0;
+    if constexpr(BALLOT_SLOTS)
     {
-        int slot_gt = gt_base;
-        int slot_eq = eq_base;
-        for_each_owned([&](float& v, int id) {
-            if(v > pivot)
-            {
-                cand_val[slot_gt] = v;
-                cand_idx[slot_gt] = id;
-                slot_gt++;
-            }
-            else if(v == pivot)
-            {
-                cand_val[slot_eq] = v;
-                cand_idx[slot_eq] = id;
-                slot_eq++;
-            }
+        int q = 0;
+        for_each_owned([&](float& v, int) {
+            const uint64_t m = __ballot(v >= pivot);
+            const int pos    = n_cand + int(__builtin_amdgcn_mbcnt_hi(
+                                             uint32_t(m >> 32), __builtin_amdgcn_mbcnt_lo(uint32_t(m), 0u)));
+            cand_slot[q++]   = v >= pivot ? pos : -1;
+            n_cand += __builtin_popcountll(m);
         });
+    }
+    else
+    {
+        // Rank candidates: all elements above the pivot first, then the ties, so a
+        // plateau at the pivot cannot hand out the same slot twice.
+        int my_gt = 0;
+        for_each_owned([&](float& v, int) { my_gt += v > pivot ? 1 : 0; });
+        gt_base = my_gt;
+        warp_cumsum(gt_base, opus::number<WARP_SIZE>{});
+        const int n_gt = __builtin_amdgcn_readlane(gt_base, WARP_SIZE - 1);
+        gt_base -= my_gt;
+
+        int my_eq = 0;
+        for_each_owned([&](float& v, int) { my_eq += v == pivot ? 1 : 0; });
+        eq_base = my_eq;
+        warp_cumsum(eq_base, opus::number<WARP_SIZE>{});
+        n_cand = n_gt + __builtin_amdgcn_readlane(eq_base, WARP_SIZE - 1);
+        eq_base += n_gt - my_eq;
+    }
+
+    constexpr int kCandSlots = kTopKRegCandCap / WARP_SIZE;
+    if(pivot > -INFINITY && n_cand >= topk && n_cand <= kCandSlots * WARP_SIZE)
+    {
+        if constexpr(BALLOT_SLOTS)
+        {
+            int q = 0;
+            for_each_owned([&](float& v, int id) {
+                const int p = cand_slot[q++];
+                if(p >= 0)
+                {
+                    cand_val[p] = v;
+                    cand_idx[p] = id;
+                }
+            });
+        }
+        else
+        {
+            int slot_gt = gt_base;
+            int slot_eq = eq_base;
+            for_each_owned([&](float& v, int id) {
+                if(v > pivot)
+                {
+                    cand_val[slot_gt] = v;
+                    cand_idx[slot_gt] = id;
+                    slot_gt++;
+                }
+                else if(v == pivot)
+                {
+                    cand_val[slot_eq] = v;
+                    cand_idx[slot_eq] = id;
+                    slot_eq++;
+                }
+            });
+        }
         __builtin_amdgcn_wave_barrier();
 
-        emit_legacy_ordered_topk(cand_val,
-                                 cand_idx,
-                                 sig_scores,
-                                 topk_weights + token_idx * stride_tk,
-                                 topk_ids + token_idx * stride_tk,
-                                 n_cand,
-                                 topk,
-                                 routed_scaling_factor,
-                                 need_renorm);
+        emit_legacy_ordered_topk<BALLOT_SLOTS>(cand_val,
+                                               cand_idx,
+                                               sig_scores,
+                                               topk_weights + token_idx * stride_tk,
+                                               topk_ids + token_idx * stride_tk,
+                                               n_cand,
+                                               topk,
+                                               routed_scaling_factor,
+                                               need_renorm);
         return;
     }
 
-    // Fallback for more candidates than the wave can stage one per lane. Rare --
-    // a poison probe measured zero hits over 4096 rows of the benchmark
-    // distribution -- but correctness depends on it, so it stays. Still register
-    // resident; it only gives up the pivot, not the VGPR-held scores.
+    // Fallback when the pivot is -inf (fewer than topk lanes hold a score above
+    // -inf) or when more than kTopKRegCandCap candidates reach it; any other
+    // pivot always has at least topk. Rare on random rows, but
+    // correctness depends on it, so it stays. Still register resident; it
+    // only gives up the pivot, not the VGPR-held scores.
     float sum                  = 0.0f;
     int topk_indice            = 0;
     float topk_value           = 0.0f;
@@ -383,8 +530,9 @@ __device__ __forceinline__ void topk_reg_wave(
         const bool has_valid_candidate = max_idx >= 0;
         if(!has_valid_candidate)
         {
-            // The wave64 launcher gate enforces topk <= 32, so an unused ID in
-            // [0, 31] always exists before each synthetic round.
+            // The launcher gate enforces topk <= wave size / 2 (32 at wave64,
+            // 16 at wave32), so an unused ID in [0, 31] always exists before
+            // each synthetic round.
             const uint32_t unused          = ~selected_low_mask;
             const uint32_t unused_from_k   = unused & (~0u << k);
             const uint32_t fallback_source = unused_from_k != 0 ? unused_from_k : unused;

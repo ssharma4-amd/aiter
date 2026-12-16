@@ -247,6 +247,7 @@ op_tests/test_quant_mxfp4_hadamard.py	5
 op_tests/test_quant_mxfp6_gemm.py	8
 op_tests/test_rmsnorm2d.py	58
 op_tests/test_rmsnorm2dFusedAddQuant.py	10
+op_tests/test_rmsnorm_permuted.py	10
 op_tests/test_rope.py	402
 op_tests/test_sample.py	24
 op_tests/test_sampling.py	34

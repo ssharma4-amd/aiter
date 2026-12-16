@@ -688,7 +688,12 @@ def add_rmsnorm_permuted_fp8(
     order: Tensor,
     epsilon: float,
 ) -> None:
-    """Quantize the BF16 result per row. An empty norm skips its BF16 store."""
+    """add_rmsnorm_permuted followed by per-row FP8 quantization into q and scale.
+
+    The FP8 result matches RMSNorm to BF16 followed by per-row quantization.
+    norm optionally receives the BF16 RMSNorm output; pass an empty tensor to
+    skip that store.
+    """
     ...
 
 
@@ -702,7 +707,16 @@ def add_rmsnorm_permuted(
     order: Tensor,
     epsilon: float,
 ) -> None:
-    """BF16 residual RMSNorm with 64 KiB input blocks indexed by order."""
+    """Residual RMSNorm over an input stored as permuted slabs (BF16 in and out).
+
+    input, residual_in, residual_out and out are contiguous [rows, n] BF16
+    tensors with n in (4096, 6144, 8192). input is read as consecutive slabs
+    of 2^15 elements (64 KiB, needs rows * n % 2^15 == 0) or 2^9 elements
+    (1 KiB); order holds one int32 per slab, the storage slab of logical slab i,
+    so a caller can normalize data in the order a sliced all-reduce produced it.
+    residual_out = input + residual_in and out = RMSNorm(residual_out) * weight
+    are written in logical row order.
+    """
     ...
 
 
