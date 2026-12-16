@@ -229,7 +229,7 @@ python3 -m atom.entrypoints.openai_server \
     --gpu-memory-utilization 0.9
 ```
 
-Environment switches (all 8 are folded into ATOM's `torch.compile` cache key so
+Environment switches (all 10 are folded into ATOM's `torch.compile` cache key so
 different flag sets never share a cached graph):
 
 | variable | default | what it does | scope |
@@ -239,15 +239,27 @@ different flag sets never share a cached graph):
 | `ATOM_IQ2R_V5_SIGNED_GATE` | `0` | size-preserving signed gate lookup after TP slicing | TP4, TP8 |
 | `ATOM_IQ2R_V5_SIGNED_DOWN` | `0` | size-preserving signed down lookup after TP slicing | TP4 |
 | `ATOM_IQ2R_V5_FUSED_ROUTER` | `0` | fused biased top-8 routing + decode route prep for small decode batches | pure TP |
+| `ATOM_IQ2R_V5_DECODE_ROUTER` | `0` | BF16 decode gate GEMM in the gfx950 FP32 reduction order (FP32 router, probed against the reference gate per layer) | TP4, TP8 decode |
 | `ATOM_IQ2R_V5_PREFILL_SHARED_ADD` | `0` | add shared-expert output in the final prefill reduction (BF16) | TP4 prefill |
 | `ATOM_IQ2R_V5_PREFILL_OVERLAP` | `0` | overlap separate shared MLP with routed gate in long prefill | TP4 prefill |
 | `ATOM_IQ2R_V5_COMM_OVERLAP` | `0` | overlap TP4 prefill reductions with router slices and permuted RMSNorm | TP4 prefill |
+| `ATOM_IQ2R_V5_PREFILL_GRAPHS` | unset | comma list of prefill lengths (multiples of 1024 up to 7168) whose post-attention block replays from a HIP graph; the first replay is checked byte-for-byte against eager | TP4, TP8 prefill |
 
 `ATOM_IQ2R_V5_SIGNED_GATE`, `ATOM_IQ2R_V5_SIGNED_DOWN` and
 `ATOM_IQ2R_V5_FUSED_ROUTER` are bit-exact against defaults. With ATOM
 `92970454d` (full-request FP8 gate dispatch on overlap slices + per-rank
 probes), all opt-ins enabled together produce 8K/16K/32K first-request outputs
 byte-identical to defaults.
+
+Recommended opt-in set (measured on TP4 and TP8; the first two are defaults):
+
+```bash
+export ATOM_IQ2R_FUSE_SHARED=1 ATOM_IQ2R_SHARED_BLOCK_FP8=1
+export ATOM_IQ2R_V5_SIGNED_GATE=1 ATOM_IQ2R_V5_FUSED_ROUTER=1 ATOM_IQ2R_V5_DECODE_ROUTER=1
+export ATOM_IQ2R_V5_PREFILL_SHARED_ADD=1 ATOM_IQ2R_V5_PREFILL_OVERLAP=1 ATOM_IQ2R_V5_COMM_OVERLAP=1
+export ATOM_IQ2R_V5_PREFILL_GRAPHS=1024
+export ATOM_IQ2R_V5_SIGNED_DOWN=1   # TP4; use 0 on TP8 (original down layout)
+```
 
 ## Correctness
 
@@ -287,6 +299,22 @@ Mean TPOT relative to native MXFP4 A4W4, same session, 1,024/1,024:
 
 Single-request prefill at 8K and 32K is 13-17% slower than MXFP4 with default
 settings (FP8 x FP8 MFMA vs FP4 x FP4 MFMA).
+
+With the recommended opt-ins (one paired session per TP width, v5 relative to
+MXFP4, negative = faster):
+
+| concurrency | TP4 TPOT | TP8 TPOT | TP4 TTFT | TP8 TTFT |
+|---|---:|---:|---:|---:|
+| 1 | -4.4% | -5.9% | -16.1% | -32.3% |
+| 2-8 | -2.2% to -4.5% | -3.5% to -8.9% | -0.9% to +5.5% | -9.8% to +7.1% |
+| 16-128 | -3.6% to -5.8% | -2.3% to -5.7% | +26.7% to +35.4% | +2.7% to +7.7% |
+| 256 | +2.0% | -0.9% | +28.5% | +8.1% |
+
+Single-request prefill in that session was -12% / +21% / +21% (TP4) and
+-35% / +9% / +6% (TP8) at 1K / 8K / 32K. Long-prefill time varies across
+server starts (an earlier TP4 start was 1-5% faster than MXFP4 at 8K and 32K),
+so treat long prefill and loaded TTFT as the open gap. Closing it needs FP4 or
+FP6 activations rather than FP8 x FP8 MFMA.
 
 Accuracy against MXFP4 is within run-to-run noise:
 
