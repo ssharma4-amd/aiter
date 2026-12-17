@@ -73,13 +73,14 @@ short prompts enough `max_tokens` for the reasoning.
 
 ## Status and known limitations
 
-- **Speed.** With the recommended opt-ins, time per output token is at or below MXFP4's at 17 of 18 measured points
-  (TP4 and TP8, concurrency 1-256). First-token latency under load and long single-request prefill are slower
-  (FP8 x FP8 against FP4 x FP4 MFMA); long-prefill time also varies across server starts.
+- **Speed** (3 independent server starts per arm and TP width, see "Results"). With the recommended opt-ins,
+  time per output token and output throughput beat MXFP4's in all three pairs at 17 of 18 points (TP4 and TP8,
+  concurrency 1-256; TP4 at 256 is a tie). First-token latency under load is higher at 9 of 18 points, mostly at
+  TP8, and TP8 single-request prefill at 8K/32K is 5-9% slower (FP8 x FP8 against FP4 x FP4 MFMA).
 - **Opt-in exactness.** TP8 opt-ins and all defaults gave byte-identical first requests at 8K/16K/32K in every
-  check. One of 10 TP4 opt-in server starts (it started while other GPUs ran heavy tests) gave a slightly
-  different 8K first request (first-token logprob -0.04316 against -0.04318); 5 further starts under the same kind
-  of load all matched, so the cause is not identified. Start with the defaults when exact reproduction matters.
+  check. One of 13 TP4 opt-in server starts (it started while other GPUs ran heavy tests) gave a slightly
+  different 8K first request (first-token logprob -0.04316 against -0.04318); every other start matched, so the
+  cause is not identified. Start with the defaults when exact reproduction matters.
 - **Quality numbers** come from earlier builds whose MoE outputs are bit-identical to these kernels' reference
   (`torch.equal` on real layers); a rerun on this exact build is pending.
 - **Calibration overlap.** The calibration and decision corpora (shared with IQ2R-v2/v3) contain the text of one
@@ -296,8 +297,9 @@ byte-identical.
 ## Recipe of the published checkpoint
 
 The published checkpoint is `GLM-5.3-IQ2Rv5`, the one evaluated under "Results". `$FP8` is the GLM-5.3 block-FP8
-checkpoint (`model_config_sha256` `81d66e3cc5d9abd08d64c4bf236fb9acbbaa984915a06492dcbec904d01ab5c1` as `calibrate`
-hashes its config). Directory digests below are the sha256 of the directory's sorted `sha256sum` list (one line per
+checkpoint, Hugging Face `zai-org/GLM-5.3` at revision `ba32f8c19c8738e2c57c71798c601d477a7bf844`
+(`model_config_sha256` `81d66e3cc5d9abd08d64c4bf236fb9acbbaa984915a06492dcbec904d01ab5c1` as `calibrate` hashes
+its config). Directory digests below are the sha256 of the directory's sorted `sha256sum` list (one line per
 file, `<sha256>  <relative path>`, sorted by path).
 
 1. **Importance and gate/up layer Hessians**: exactly steps 1-4 of "Recipe of the published checkpoint" in
@@ -467,69 +469,69 @@ Test plan run on this branch (MI350X, gfx950, fresh JIT build):
   (factual, arithmetic, code, translation, reasoning, poetry; greedy and sampled) with no empty, looping or
   script-switching output.
 
-## Results (MI350X, TP4 unless noted)
+## Results (MI350X)
 
-Memory with `--gpu-memory-utilization 0.9` on the same build:
+### Speed and memory against MXFP4 A4W4
 
-| | v5 | MXFP4 A4W4 |
-|---|---:|---:|
-| KV cache available per GPU | **176.45 GB** | 139.70 GB |
+Build `glm-5.3-iq2r-v5-rc2` (this code), checkpoint as in "Recipe of the published checkpoint", recommended
+opt-ins (`ATOM_IQ2R_V5_SIGNED_DOWN=1` at TP4, `0` at TP8), against native MXFP4 A4W4: the FP8 checkpoint with
+`--online_quant_config '{"global_quant_config":"ptpc_fp8","layer_quant_config":{"*expert*":"mxfp4"},"exclude_layer":["lm_head","model.embed_tokens","*.mlp.gate"]}'`.
+Both arms: `ATOM_MONO_ENABLE=0`, FP8 KV cache, `--max-model-len 262144 --max-num-seqs 256
+--max-num-batched-tokens 16384 --cudagraph-capture-sizes "[1,2,4,8,16,32,64,128,256]"
+--gpu-memory-utilization 0.9 --no-enable_prefix_caching`. Each arm had 3 independent server starts per TP width,
+each with an empty compile cache; TP4 pairs ran at the same time on disjoint GPU sets, swapped every start, and
+TP8 ran one arm at a time on all 8 GPUs. Every point is ATOM's benchmark client, plain completions with random
+tokens:
 
-That is **1.26x** MXFP4's KV capacity (+36.8 GB/GPU).
+```bash
+python3 -m atom.benchmarks.benchmark_serving --backend openai --base-url http://127.0.0.1:$PORT \
+    --model $FP8 --served-model-name zai-org/GLM-5.3 --dataset-name random \
+    --random-input-len 1024 --random-output-len 1024 --random-range-ratio 1.0 --ignore-eos \
+    --max-concurrency $C --num-prompts $((2 * C > 4 ? 2 * C : 4)) --num-warmups 2 --seed 0
+# single-request prefill: --random-input-len 1024|8192|32768 --random-output-len 1 --max-concurrency 1 --num-prompts 12
+```
 
-Mean TPOT relative to native MXFP4 A4W4, same session, 1,024/1,024:
+Medians over the 3 starts (ms; v5 / MXFP4 ratios, lower latency and higher throughput are better). The last column
+says whether v5 was better in all 3 paired starts (win), in none (loss) or in some (mixed), for TPOT, output
+tokens/s and TTFT:
 
-| concurrency | TP4 v5 vs MXFP4 TPOT | TP8 v5 vs MXFP4 TPOT |
-|---|---:|---:|
-| 1-4 | 3-7% faster | 1-7% faster |
-| 8-64 | -4% to +4% | -2% to +1% |
-| 128 | +0.4% | +1.7% |
-| 256 | +4.9% | +2.1% |
+| TP | c | MXFP4 TPOT | v5 TPOT | ratio | MXFP4 TTFT | v5 TTFT | ratio | tok/s ratio | TPOT / tok/s / TTFT |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 4 | 1 | 10.954 | 10.612 | 0.969 | 93.9 | 78.4 | 0.835 | 1.034 | win / win / win |
+| 4 | 2 | 10.678 | 10.392 | 0.973 | 111.3 | 126.1 | 1.133 | 1.031 | win / win / mixed |
+| 4 | 4 | 11.520 | 11.064 | 0.960 | 255.7 | 252.9 | 0.989 | 1.040 | win / win / mixed |
+| 4 | 8 | 12.902 | 12.753 | 0.988 | 366.5 | 389.4 | 1.063 | 1.010 | win / win / loss |
+| 4 | 16 | 15.398 | 15.238 | 0.990 | 609.8 | 685.6 | 1.124 | 1.006 | win / win / loss |
+| 4 | 32 | 19.225 | 18.342 | 0.954 | 959.1 | 1,001.3 | 1.044 | 1.045 | win / win / mixed |
+| 4 | 64 | 24.638 | 23.257 | 0.944 | 1,587.3 | 1,638.0 | 1.032 | 1.053 | win / win / loss |
+| 4 | 128 | 32.205 | 31.163 | 0.968 | 2,822.0 | 2,894.9 | 1.026 | 1.029 | win / win / loss |
+| 4 | 256 | 42.368 | 42.447 | 1.002 | 5,243.0 | 5,413.2 | 1.032 | 0.996 | mixed / mixed / mixed |
+| 8 | 1 | 11.082 | 10.479 | 0.946 | 96.9 | 65.2 | 0.673 | 1.060 | win / win / win |
+| 8 | 2 | 11.382 | 10.344 | 0.909 | 101.8 | 121.3 | 1.191 | 1.098 | win / win / mixed |
+| 8 | 4 | 11.044 | 10.666 | 0.966 | 190.7 | 166.6 | 0.874 | 1.037 | win / win / win |
+| 8 | 8 | 11.989 | 11.303 | 0.943 | 307.3 | 296.4 | 0.964 | 1.060 | win / win / mixed |
+| 8 | 16 | 13.115 | 12.831 | 0.978 | 401.0 | 435.0 | 1.085 | 1.021 | win / win / loss |
+| 8 | 32 | 15.061 | 14.482 | 0.962 | 651.2 | 668.4 | 1.026 | 1.038 | win / win / loss |
+| 8 | 64 | 19.320 | 18.119 | 0.938 | 1,040.2 | 1,101.7 | 1.059 | 1.060 | win / win / loss |
+| 8 | 128 | 23.816 | 22.979 | 0.965 | 1,808.5 | 1,950.4 | 1.078 | 1.027 | win / win / loss |
+| 8 | 256 | 31.209 | 30.819 | 0.987 | 3,341.2 | 3,649.5 | 1.092 | 1.003 | win / win / loss |
 
-Single-request prefill at 8K and 32K is 13-17% slower than MXFP4 with default
-settings (FP8 x FP8 MFMA vs FP4 x FP4 MFMA).
+Single-request prefill TTFT (ms), median [min-max] over the 3 starts:
 
-With the recommended opt-ins: one paired session per TP width on 8 MI350X (TP4 on 4 GPUs, TP8 on 8), v5 then
-native MXFP4 A4W4 on the same GPUs with fresh servers and empty compile caches, `benchmark_serving` random
-1,024/1,024, max(4, 2 x concurrency) measured requests after two warmups, FP8 KV cache, `ATOM_MONO_ENABLE=0`.
-Times are means in ms; ratios are v5 / MXFP4 (lower latency, higher throughput is better).
+| TP | input tokens | MXFP4 | v5 | ratio | result |
+|---:|---:|---:|---:|---:|---|
+| 4 | 1,024 | 87.7 [86.3-88.9] | 75.9 [75.1-76.2] | 0.866 | win (3/3) |
+| 4 | 8,192 | 418.4 [416.6-419.0] | 411.5 [408.4-412.2] | 0.983 | win (3/3) |
+| 4 | 32,768 | 1,692.1 [1,678.0-1,695.2] | 1,601.2 [1,598.7-1,605.7] | 0.946 | win (3/3) |
+| 8 | 1,024 | 90.4 [89.2-91.1] | 58.8 [58.6-59.9] | 0.650 | win (3/3) |
+| 8 | 8,192 | 306.6 [305.3-306.9] | 332.8 [332.4-333.1] | 1.085 | loss (0/3) |
+| 8 | 32,768 | 1,265.6 [1,265.4-1,266.5] | 1,334.4 [1,332.1-1,337.6] | 1.054 | loss (0/3) |
 
-| TP | c | MXFP4 TPOT | v5 TPOT | TPOT ratio | MXFP4 TTFT | v5 TTFT | TTFT ratio | tok/s ratio |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 4 | 1 | 11.163 | 10.671 | 0.956 | 93.9 | 78.8 | 0.839 | 1.047 |
-| 4 | 2 | 10.798 | 10.413 | 0.964 | 110.7 | 116.7 | 1.055 | 1.036 |
-| 4 | 4 | 11.634 | 11.116 | 0.956 | 243.0 | 253.7 | 1.044 | 1.045 |
-| 4 | 8 | 12.955 | 12.669 | 0.978 | 395.4 | 391.8 | 0.991 | 1.022 |
-| 4 | 16 | 15.726 | 15.168 | 0.965 | 577.0 | 781.2 | 1.354 | 1.023 |
-| 4 | 32 | 19.391 | 18.275 | 0.943 | 910.0 | 1201.6 | 1.321 | 1.043 |
-| 4 | 64 | 24.917 | 23.632 | 0.948 | 1581.9 | 2004.1 | 1.267 | 1.034 |
-| 4 | 128 | 32.579 | 31.379 | 0.963 | 2801.6 | 3579.3 | 1.278 | 1.013 |
-| 4 | 256 | 42.574 | 43.424 | 1.020 | 5209.7 | 6695.0 | 1.285 | 0.954 |
-| 8 | 1 | 11.080 | 10.431 | 0.942 | 96.1 | 65.1 | 0.677 | 1.065 |
-| 8 | 2 | 11.350 | 10.346 | 0.912 | 102.2 | 108.1 | 1.057 | 1.096 |
-| 8 | 4 | 11.028 | 10.648 | 0.966 | 192.7 | 173.9 | 0.902 | 1.037 |
-| 8 | 8 | 11.964 | 11.290 | 0.944 | 278.9 | 298.7 | 1.071 | 1.057 |
-| 8 | 16 | 13.127 | 12.794 | 0.975 | 414.8 | 426.1 | 1.027 | 1.024 |
-| 8 | 32 | 14.819 | 14.486 | 0.978 | 639.3 | 669.1 | 1.047 | 1.020 |
-| 8 | 64 | 19.261 | 18.160 | 0.943 | 1023.4 | 1101.4 | 1.076 | 1.053 |
-| 8 | 128 | 23.748 | 23.025 | 0.970 | 1803.2 | 1941.4 | 1.077 | 1.024 |
-| 8 | 256 | 31.076 | 30.807 | 0.991 | 3335.7 | 3605.6 | 1.081 | 1.000 |
+KV cache per GPU at `--gpu-memory-utilization 0.9` (ATOM's `sub-pool kv` line, GiB): **TP4 171.5 vs 137.5
+(1.25x)**, TP8 198.0 vs 181.7 (1.09x). All 18 v5 starts gave first requests at 8K/16K/32K byte-identical to the
+default path.
 
-At TP4 c=256 the first streamed interval accounts for the higher mean TPOT; the later intervals are faster than
-MXFP4's at every point. Single-request prefill (12 prompts per length, concurrency 1, one output token), TTFT in ms:
-
-| TP | input tokens | MXFP4 | v5 | ratio |
-|---:|---:|---:|---:|---:|
-| 4 | 1,024 | 87.2 | 76.4 | 0.876 |
-| 4 | 8,192 | 415.8 | 504.3 | 1.213 |
-| 4 | 32,768 | 1677.4 | 2032.0 | 1.211 |
-| 8 | 1,024 | 89.8 | 58.3 | 0.649 |
-| 8 | 8,192 | 305.6 | 332.4 | 1.088 |
-| 8 | 32,768 | 1264.8 | 1337.9 | 1.058 |
-
-Long prefill varies across server starts: an earlier TP4 start of the previous build averaged 409.8 ms at 8K and
-1,596.3 ms at 32K against MXFP4's 414.7 and 1,676.2 ms. Treat loaded TTFT and long prefill as the open gap;
-closing it needs FP4 or FP6 activations rather than FP8 x FP8 MFMA.
+### Quality against MXFP4
 
 Accuracy against MXFP4 is within run-to-run noise. These ran on earlier builds of the same checkpoint whose MoE
 outputs are bit-identical (`torch.equal`, real layers, TP4/TP8, M = 1-512) to these kernels' reference:

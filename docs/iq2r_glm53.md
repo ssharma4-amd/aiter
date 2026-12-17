@@ -636,7 +636,8 @@ The published checkpoint is the 1,024-entry LDLQ checkpoint evaluated under
 "Quality against MXFP4". `$FP8` is the GLM-5.3 block-FP8 checkpoint
 (`model_config_sha256`
 `81d66e3cc5d9abd08d64c4bf236fb9acbbaa984915a06492dcbec904d01ab5c1` as
-`calibrate` hashes its config; its Hub revision was not recorded). In order:
+`calibrate` hashes its config; Hugging Face `zai-org/GLM-5.3`, revision
+`ba32f8c19c8738e2c57c71798c601d477a7bf844`). In order:
 
 1. Build the calibration corpus (`corpus.jsonl`, sha256 `1aab8c26...891bc8`)
    and the decision corpus (`decisions.jsonl`, sha256 `f1c60e0f...21ecd7`)
